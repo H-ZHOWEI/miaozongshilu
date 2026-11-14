@@ -1,0 +1,14 @@
+{
+  "chrome.exe": {
+    "total_time": 3600.0,
+    "foreground_time": 3600.0,
+    "background_time": 0,
+    "daily_data": {
+      "2026-01-01": {
+        "total_time": 3600.0,
+        "foreground_time": 3600.0,
+        "background_time": 0
+      }
+    }
+  }
+}

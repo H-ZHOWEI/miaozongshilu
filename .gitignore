@@ -1,0 +1,19 @@
+# ===== 个人数据（绝不入库）=====
+# 这 4 个文件是程序跑起来后在你电脑上生成的个人记录，只在你本机存在
+program_times.json
+tracking_schemes.json
+program_notes.json
+hidden_programs.json
+
+# ===== 打包中间产物 =====
+build/
+dist/*
+!dist/喵踪时录.exe
+__pycache__/
+*.pyc
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

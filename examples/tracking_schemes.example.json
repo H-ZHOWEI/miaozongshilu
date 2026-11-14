@@ -1,0 +1,15 @@
+{
+  "schemes": {
+    "工作": {
+      "WINWORD.EXE": { "type": "foreground" },
+      "EXCEL.EXE": { "type": "foreground" },
+      "chrome.exe": { "type": "foreground" },
+      "WeChat.exe": { "type": "foreground" }
+    },
+    "娱乐": {
+      "QQMusic.exe": { "type": "background" },
+      "cloudmusic.exe": { "type": "background" }
+    }
+  },
+  "current_scheme": "工作"
+}
