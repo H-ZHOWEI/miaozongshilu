@@ -1,0 +1,20 @@
+{
+  "name": "喵踪时录",
+  "description": "Windows 程序使用时长统计工具，按日/周/月记录各程序运行时长，支持前台与后台两种口径。",
+  "version": "",
+  "platforms": [
+    "pc"
+  ],
+  "category": "效率工具",
+  "icon": "⏱️",
+  "color": "#00A985",
+  "tags": [
+    "用时统计",
+    "前台",
+    "后台"
+  ],
+  "homepage": "https://github.com/H-ZHOWEI/miaozongshilu",
+  "fallback": {
+    "pc": "dist/喵踪时录.exe"
+  }
+}
