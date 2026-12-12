@@ -16,5 +16,6 @@
   "homepage": "https://github.com/H-ZHOWEI/miaozongshilu",
   "fallback": {
     "pc": "dist/喵踪时录.exe"
-  }
+  },
+  "release_date": "2026-11-14"
 }
