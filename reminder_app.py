@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""喵踪时录 v1.1.0 —— Windows 程序使用时长统计工具
+"""喵踪时录 v1.1.1 —— Windows 程序使用时长统计工具
 
 作者：爱吃蟹黄先生
 优化要点：
@@ -7,11 +7,13 @@
 2. 数据安全：exe 所在目录为数据目录（兼容旧 cwd 数据）、原子写盘、自动滚动备份、异常日志
 3. 交互修复：增量刷新消除闪烁、隐藏恢复索引修复、备注解析用 iid 不再截断、统计合计/导出/搜索
 4. 内置更新：常驻版本号 + 启动静默检查 + 非模态横幅 + 分段下载校验 + 程序内自替换
+5. 中文说明：内置常见进程词典 + 命名规则推测，英文程序名旁附中文说明，悬停/右键可看「这是什么程序」
 """
 
 import ctypes
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -33,7 +35,7 @@ except ImportError:  # 兼容旧的单文件打包方式
     cleanup_old_mei = lambda *a, **kw: None
 
 APP_NAME = "喵踪时录"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DATA_FILES = ("program_times.json", "tracking_schemes.json", "hidden_programs.json", "program_notes.json")
 FONT_FAMILY = "Microsoft YaHei UI"
 MAX_TICK_DELTA = 5.0          # 超过 5 秒视为休眠/挂起，不按真实间隔计入
@@ -170,6 +172,373 @@ def parse_time_to_seconds(text):
         return h * 3600 + m * 60 + s
     except Exception:
         return 0
+
+
+# ---------------------------------------------------------------------------
+# 程序名中文说明（键统一小写）
+#   1) 先查内置词典 PROGRAM_ZH（简短中文名）与 PROGRAM_DESC（详细说明）
+#   2) 查不到再按文件名关键词推测（更新程序 / 后台服务 / 内嵌网页组件 等）
+#   3) 用户自己的「备注」永远优先于内置说明
+# ---------------------------------------------------------------------------
+
+PROGRAM_ZH = {
+    # ---- Windows 系统进程 ----
+    "system": "系统内核进程（系统必需，勿结束）",
+    "system idle process": "系统空闲进程（显示 CPU 空闲比例）",
+    "registry": "注册表进程（系统必需，勿结束）",
+    "memcompression": "内存压缩（系统压缩闲置内存）",
+    "smss.exe": "会话管理器（系统必需）",
+    "csrss.exe": "客户端服务器子系统（系统必需）",
+    "wininit.exe": "Windows 启动初始化（系统必需）",
+    "winlogon.exe": "Windows 登录程序（系统必需）",
+    "services.exe": "系统服务管理器（系统必需）",
+    "lsass.exe": "本地安全认证（系统必需）",
+    "lsm.exe": "本地会话管理器（系统）",
+    "svchost.exe": "系统服务宿主（多个系统服务共用）",
+    "dwm.exe": "桌面窗口管理器（窗口特效与合成）",
+    "explorer.exe": "资源管理器（桌面、任务栏、此电脑）",
+    "conhost.exe": "命令行窗口宿主",
+    "cmd.exe": "命令提示符（黑色命令行窗口）",
+    "powershell.exe": "PowerShell 命令行",
+    "pwsh.exe": "PowerShell 7 命令行",
+    "windowsterminal.exe": "Windows 终端",
+    "taskhostw.exe": "任务计划宿主（系统定时任务）",
+    "taskhost.exe": "任务计划宿主（系统定时任务）",
+    "runtimebroker.exe": "系统权限代理（UWP 应用权限）",
+    "backgroundtaskhost.exe": "后台任务宿主（UWP 应用后台）",
+    "dllhost.exe": "COM 组件代理（系统组件宿主）",
+    "sihost.exe": "Shell 基础结构宿主（系统）",
+    "shellexperiencehost.exe": "开始菜单/操作中心界面",
+    "startmenuexperiencehost.exe": "开始菜单",
+    "searchapp.exe": "Windows 搜索界面",
+    "searchui.exe": "Windows 搜索界面",
+    "searchindexer.exe": "Windows 搜索索引（维护磁盘搜索）",
+    "searchprotocolhost.exe": "搜索协议宿主",
+    "searchfilterhost.exe": "搜索筛选器宿主",
+    "textinputhost.exe": "触摸键盘/输入面板",
+    "tabtip.exe": "触摸键盘",
+    "ctfmon.exe": "输入法指示器（微软输入法）",
+    "chsime.exe": "微软拼音输入法",
+    "applicationframehost.exe": "通用应用窗口宿主（UWP 窗口外框）",
+    "systemsettings.exe": "Windows 设置",
+    "systemsettingsbroker.exe": "Windows 设置代理",
+    "calculatorapp.exe": "计算器",
+    "video.ui.exe": "电影和电视（媒体播放）",
+    "notepad.exe": "记事本",
+    "taskmgr.exe": "任务管理器",
+    "logonui.exe": "Windows 登录界面",
+    "wlanext.exe": "Windows 无线网络扩展服务",
+    "msedge.exe": "Microsoft Edge 浏览器",
+    "msedgewebview2.exe": "Edge 网页组件（很多软件靠它显示内嵌网页）",
+    "microsoftedgeupdate.exe": "Microsoft Edge 更新程序",
+    "onedrive.sync.service.exe": "OneDrive 同步服务",
+    "onedrivestandaloneupdater.exe": "OneDrive 更新程序",
+    "smartscreen.exe": "Windows 安全筛选（SmartScreen 拦截）",
+    "securityhealthservice.exe": "Windows 安全中心服务",
+    "securityhealthsystray.exe": "Windows 安全中心托盘图标",
+    "msmpeng.exe": "Windows Defender 防病毒引擎",
+    "nissrv.exe": "Windows Defender 网络检测",
+    "mpcmdrun.exe": "Windows Defender 命令行扫描",
+    "mpsigstub.exe": "Windows Defender 病毒库更新安装器",
+    "mspcmanagercore.exe": "微软电脑管家（PC Manager）核心服务",
+    "mspcmanagerservice.exe": "微软电脑管家（PC Manager）后台服务",
+    "wermgr.exe": "Windows 错误报告",
+    "compattelrunner.exe": "兼容性遥测（评估系统升级兼容性）",
+    "devicecensus.exe": "设备信息统计（系统遥测）",
+    "usoclient.exe": "Windows 更新会话",
+    "mousocoreworker.exe": "Windows 更新工作进程",
+    "sppsvc.exe": "软件保护服务（系统激活）",
+    "wmiprvse.exe": "WMI 提供程序宿主",
+    "wmiregistrationservice.exe": "WMI 注册服务",
+    "wmiadap.exe": "WMI 性能适配",
+    "wudfhost.exe": "用户模式驱动宿主",
+    "fontdrvhost.exe": "字体驱动宿主",
+    "spoolsv.exe": "打印后台服务（管理打印任务）",
+    "printisolationhost.exe": "打印隔离宿主（打印驱动沙盒）",
+    "audiodg.exe": "音频引擎（系统声音处理）",
+    "dashost.exe": "设备关联宿主（蓝牙/无线设备连接）",
+    "sensor.exe": "传感器服务",
+    "presentationfontcache.exe": "字体缓存服务",
+    "aggregatorhost.exe": "系统任务宿主",
+    "dataexchangehost.exe": "数据交换宿主",
+    "comppkgsrv.exe": "组件包服务",
+    "credentialenrollmentmanager.exe": "凭据注册管理（Windows Hello）",
+    "useroobebroker.exe": "系统初始设置代理",
+    "phoneexperiencehost.exe": "手机连接（Phone Link）",
+    "yourphoneappproxy.exe": "手机连接代理",
+    # ---- 常用软件 ----
+    "weixin.exe": "微信",
+    "wechatappex.exe": "微信小程序/内置网页组件",
+    "qq.exe": "QQ",
+    "qqex.exe": "QQ 扩展组件（内置网页/小程序）",
+    "qqscreenshot.exe": "QQ 截图工具",
+    "qqmusic.exe": "QQ 音乐",
+    "qmweiyun.exe": "QQ 音乐微云组件",
+    "tim.exe": "TIM（办公版 QQ）",
+    "qqbrowser.exe": "QQ 浏览器",
+    "wps.exe": "WPS Office（文字/主程序）",
+    "et.exe": "WPS 表格",
+    "wpp.exe": "WPS 演示",
+    "wpscloudsvr.exe": "WPS 云文档服务",
+    "wpsupdate.exe": "WPS 更新程序",
+    "ksolaunch.exe": "WPS 金山办公启动器",
+    "wetype_service.exe": "微信输入法服务",
+    "wetype_renderer.exe": "微信输入法界面组件",
+    "wetype_server.exe": "微信输入法后台服务",
+    "wetype_update.exe": "微信输入法更新程序",
+    "sogoucloud.exe": "搜狗输入法云服务",
+    "sgtool.exe": "搜狗输入法工具组件",
+    "baidunetdisk.exe": "百度网盘",
+    "baidunetdiskunite.exe": "百度网盘（新版客户端）",
+    "baidunetdiskhost.exe": "百度网盘后台组件",
+    "yundetectservice.exe": "百度网盘检测服务",
+    "nutstoreclient.exe": "坚果云（网盘同步）",
+    "zhixin.exe": "致信（单位邮件/办公客户端）",
+    "awesun.exe": "向日葵远程控制",
+    "todesk.exe": "ToDesk 远程控制",
+    "sakurafrpservice.exe": "SakuraFrp 内网穿透服务",
+    "everything.exe": "Everything 文件搜索工具",
+    "pdf24.exe": "PDF24 工具箱（PDF 处理）",
+    "snipaste.exe": "Snipaste 截图工具",
+    "wallpaper32.exe": "Wallpaper Engine 动态壁纸",
+    "wallpaper64.exe": "Wallpaper Engine 动态壁纸",
+    "wallpaperservice32.exe": "Wallpaper Engine 壁纸服务",
+    "steam++.exe": "Watt Toolkit 网络加速工具（原名 Steam++）",
+    "steam++.accelerator.exe": "Steam++ 加速服务",
+    "steam.exe": "Steam 游戏平台",
+    "steamwebhelper.exe": "Steam 内置网页（商店/社区）",
+    "chrome.exe": "Google Chrome 浏览器",
+    "firefox.exe": "Firefox 浏览器",
+    "pycharm64.exe": "PyCharm（Python 开发工具）",
+    "fsnotifier.exe": "PyCharm 文件变更监听（辅助程序）",
+    "python.exe": "Python 运行环境",
+    "pythonw.exe": "Python 运行环境（无窗口）",
+    "node.exe": "Node.js 运行环境",
+    "code.exe": "Visual Studio Code 编辑器",
+    "workbuddy.exe": "WorkBuddy 智能助手",
+    "workbuddy-app.exe": "WorkBuddy 智能助手",
+    "极空间.exe": "极空间 NAS 客户端",
+    "喵来提醒.exe": "自家小工具（喵来提醒）",
+    "喵想奇记.exe": "自家小工具（喵想奇记）",
+    "喵数仓记.exe": "自家小工具（喵数仓记）",
+    "喵时纪程.exe": "自家小工具（喵时纪程）",
+    "喵踪时录.exe": "就是本软件（喵踪时录）",
+    "dingtalk.exe": "钉钉",
+    "feishu.exe": "飞书",
+    "lark.exe": "飞书",
+    "wemeetapp.exe": "腾讯会议",
+    "adrive.exe": "阿里云盘",
+    "thunder.exe": "迅雷下载",
+    "idman.exe": "IDM 下载器",
+    "bandizip.exe": "Bandizip 压缩软件",
+    "winrar.exe": "WinRAR 压缩软件",
+    "7zfm.exe": "7-Zip 压缩管理器",
+    "potplayermini64.exe": "PotPlayer 影音播放器",
+    "cloudmusic.exe": "网易云音乐",
+    "kugou.exe": "酷狗音乐",
+    # ---- 驱动 / 服务 / 组件类 ----
+    "sangforpwex.exe": "深信服 VPN/零信任客户端组件",
+    "sangforudprotectex.exe": "深信服安全防护组件",
+    "intelcphdcpsvc.exe": "英特尔显示音频服务",
+    "intelcphecisvc.exe": "英特尔管理引擎（ME）服务",
+    "igfxem.exe": "英特尔显卡事件管理",
+    "igfxcuiservice.exe": "英特尔显卡控制面板服务",
+    "rtkauduservice64.exe": "Realtek 声卡音频服务",
+    "rtkbtmanserv.exe": "Realtek 蓝牙管理服务",
+    "rtkuwp.exe": "Realtek 声卡相关组件",
+    "vmware-usbarbitrator64.exe": "VMware 虚拟机 USB 服务",
+    "vmwsprrdpwks.exe": "VMware 虚拟机组件",
+    "sqlservr.exe": "Microsoft SQL Server 数据库服务",
+    "sqlbrowser.exe": "SQL Server 浏览器服务",
+    "sqlwriter.exe": "SQL Server 卷影复制写入器",
+    "mqsvc.exe": "Microsoft 消息队列（MSMQ）服务",
+    "promecefpluginhost.exe": "内嵌网页组件（CEF，某软件内置浏览器）",
+    "jhi_service.exe": "英特尔动态平台服务（管理引擎相关）",
+    "horizon_client_service.exe": "Horizon 客户端后台服务",
+    "olicenseheartbeat.exe": "授权心跳校验（某商业软件的授权服务）",
+    "full-line-inference.exe": "某软件的 AI 推理组件",
+    "oneapp.igcc.winservice.exe": "OneApp 后台服务（某应用组件）",
+    "crashpad_handler.exe": "崩溃报告处理（Chromium 系软件常见）",
+    "setup.exe": "安装程序（具体看是哪个软件）",
+    "updater.exe": "更新程序（具体看是哪个软件）",
+}
+
+# 详细说明（悬停提示与「这是什么程序」里显示）
+PROGRAM_DESC = {
+    "node.exe": "Node.js 运行时。很多工具（WorkBuddy、网页类/开发类软件）的后台功能靠它运行；它本身不是病毒，结束它可能导致这些工具异常。",
+    "python.exe": "Python 解释器。正在运行的某个 Python 脚本或工具（比如本软件源码、自动化脚本）会显示成它。",
+    "pythonw.exe": "Python 解释器的无窗口版本，同样是某个 Python 脚本在后台运行。",
+    "msedgewebview2.exe": "微软 Edge 的网页嵌入组件。越来越多的桌面软件用它来显示登录页、公告、设置界面等内嵌网页，常见且通常无需理会。",
+    "chrome.exe": "Google Chrome 浏览器。如果开了多个标签页或扩展，会同时出现多个同名进程，内存是合并统计的。",
+    "weixin.exe": "微信电脑版主程序。",
+    "wechatappex.exe": "微信里的小程序、公众号文章或内置网页，由这个组件单独承载。",
+    "wps.exe": "WPS Office 主程序（文字/综合入口）。",
+    "et.exe": "WPS 表格，相当于 Excel 的表格组件。",
+    "wpscloudsvr.exe": "WPS 的云文档同步服务，负责打开/保存云端文件，后台常驻。",
+    "pdf24.exe": "PDF24 工具箱的主程序，用于合并、转换、压缩 PDF 等。",
+    "steam++.exe": "Steam++（现改名 Watt Toolkit），用于加速 Steam/社区等网络访问的工具。",
+    "steam++.accelerator.exe": "Steam++ 的加速服务（没有界面，加速时后台运行）。",
+    "awesun.exe": "向日葵远程控制主程序，用于远程协助/远程桌面。",
+    "todesk.exe": "ToDesk 远程控制主程序，用于远程协助/远程桌面。",
+    "nutstoreclient.exe": "坚果云客户端，负责同步网盘文件。",
+    "workbuddy-app.exe": "WorkBuddy 智能助手桌面端（本软件就是它帮我优化/打包的）。它下面可能同时有多个子进程。",
+    "workbuddy.exe": "WorkBuddy 智能助手相关程序。",
+    "zhixin.exe": "致信，单位使用的邮件/协同办公客户端。",
+    "wallpaper64.exe": "Wallpaper Engine（动态壁纸软件）正在显示桌面壁纸，32 位系统对应 wallpaper32.exe。",
+    "pycharm64.exe": "PyCharm 集成开发环境（写 Python 用的 IDE）。",
+    "fsnotifier.exe": "PyCharm 自带的文件变更监听小工具，随 PyCharm 启动，用于感知项目文件变化。",
+    "everything.exe": "Everything 文件搜索工具，用于秒搜本机文件。",
+    "snipaste.exe": "Snipaste 截图贴图工具。",
+    "svchost.exe": "Windows 服务宿主进程：多个系统服务共用它来运行。系统里同时存在很多个属正常现象，只要内存占用正常就不用管。",
+    "dwm.exe": "桌面窗口管理器，负责窗口透明、动画和画面合成，是 Windows 显示必需进程。",
+    "explorer.exe": "资源管理器：桌面图标、任务栏、「此电脑」文件窗口都由它负责；结束它会让桌面消失（会自动重启）。",
+    "conhost.exe": "命令行窗口宿主：当有 cmd/PowerShell 在黑窗口里运行时就会出现它。",
+    "runtimebroker.exe": "微软商店/系统自带应用的权限代理，负责给 UWP 应用发放文件、网络等权限。",
+    "taskhostw.exe": "系统计划任务的主机进程，定时任务（如自动清理、更新检查）由它触发。",
+    "msedge.exe": "Microsoft Edge 浏览器。",
+    "crashpad_handler.exe": "Chromium 内核软件（Chrome/Edge 等）的崩溃报告组件，崩溃时收集信息用。",
+    "promecefpluginhost.exe": "某软件内嵌网页用的 CEF 组件（Chromium Embedded Framework），用于显示软件里的网页界面。",
+    "steamwebhelper.exe": "Steam 客户端内置的网页组件，用来显示商店、社区、好友列表等页面。",
+    "sangforpwex.exe": "深信服 VPN/零信任（EasyConnect / aTrust）客户端组件，连内网时使用。",
+    "sangforudprotectex.exe": "深信服 VPN 自带的安全防护组件。",
+    "olicenseheartbeat.exe": "某商业软件的授权心跳程序，用于定期向授权服务器确认授权有效。",
+    "qmweiyun.exe": "QQ 音乐与微云相关联的组件。",
+    "wetype_service.exe": "微信输入法的后台服务。",
+    "wetype_renderer.exe": "微信输入法的界面渲染组件。",
+    "wetype_server.exe": "微信输入法的后台服务进程。",
+    "wetype_update.exe": "微信输入法的更新程序。",
+    "ksolaunch.exe": "WPS 金山办公的启动器，用于快速拉起 WPS 各组件。",
+    "wpsupdate.exe": "WPS 的更新程序。",
+}
+
+# 按文件名关键词推测（返回：疑似中文名, 推测依据说明）
+_GUESS_RULES = [
+    (lambda n: n.startswith("microsoftedge_") or "edgeupdate" in n or "edge_update" in n,
+     "疑似 Edge 更新程序",
+     "名字以 MicrosoftEdge 开头并带版本号，通常是 Edge 浏览器的自动更新包，更新完会自行退出。"),
+    (lambda n: n.startswith("clientupdate"),
+     "疑似客户端更新程序",
+     "以 ClientUpdate 开头的文件一般是某个软件的自动更新程序，带随机后缀的更新包在更新完成后会被删除。"),
+    (lambda n: any(k in n for k in ("setup", "install")),
+     "疑似安装程序",
+     "名字含 setup/install，说明这是某个软件的安装包正在运行；装完后一般会自动退出。"),
+    (lambda n: any(k in n for k in ("update", "updater", "upgrade", "patch")),
+     "疑似更新程序",
+     "名字含 update/patch，多半是某个软件在后台检查或安装更新，短暂出现属于正常现象。"),
+    (lambda n: "crash" in n,
+     "疑似崩溃报告组件",
+     "名字含 crash，是软件崩溃后收集错误信息的组件，常在崩溃后才出现或常驻。"),
+    (lambda n: "helper" in n,
+     "疑似辅助程序",
+     "名字含 helper，通常是某个软件的辅助进程（更新、托盘、硬件加速等），随主程序一起启动。"),
+    (lambda n: any(k in n for k in ("service", "svchost")) or n.endswith("svc.exe"),
+     "疑似后台服务",
+     "名字含 service/svc，是某个软件或系统的后台服务，没有窗口但一直在运行。"),
+    (lambda n: any(k in n for k in ("launcher", "launch")),
+     "疑似启动器",
+     "名字含 launcher，负责拉起主程序，拉起后一般会自动退出或缩到托盘。"),
+    (lambda n: any(k in n for k in ("renderer", "webview", "cef", "browser")),
+     "疑似内嵌网页组件",
+     "名字含 renderer/webview/cef/browser，是某个软件用来显示内嵌网页（登录页、资讯页等）的组件。"),
+    (lambda n: "host" in n,
+     "疑似宿主进程",
+     "名字含 host，是被系统或其他程序调用来承载某个功能的宿主进程。"),
+    (lambda n: any(k in n for k in ("agent", "daemon", "worker")),
+     "疑似后台工作进程",
+     "名字含 agent/daemon/worker，是某个软件常驻后台的执行进程。"),
+    (lambda n: "monitor" in n,
+     "疑似监控程序",
+     "名字含 monitor，通常是某个软件用来监视状态（硬件、网络、更新）的小程序。"),
+    (lambda n: any(k in n for k in ("driver", "drv")),
+     "疑似驱动相关程序",
+     "名字含 driver/drv，属于硬件驱动或驱动辅助程序。"),
+    (lambda n: re.match(r"^[0-9a-f]{8,}(\.exe)?$", n) is not None,
+     "疑似随机命名的临时组件",
+     "名字是一串无意义的字母数字，常见于安装包解压出的临时文件、更新组件或推广程序；可疑时可先隐藏观察。"),
+]
+
+
+def classify_program(name):
+    """按进程名给出中文说明。返回 (简短中文名, 详细说明, 是否内置词典收录)"""
+    key = (name or "").strip().lower()
+    if not key:
+        return "", "", False
+    if key in PROGRAM_ZH:
+        return PROGRAM_ZH[key], PROGRAM_DESC.get(key, ""), True
+    for pred, label, desc in _GUESS_RULES:
+        try:
+            if pred(key):
+                return label, desc, False
+        except Exception:
+            continue
+    return "", "", False
+
+
+class TreeTooltip:
+    """鼠标悬停在 Treeview 某一行时显示说明气泡（不抢焦点、不成模态）"""
+
+    def __init__(self, tree, text_func):
+        self.tree = tree
+        self.text_func = text_func       # (iid) -> str；空串表示这一行不显示
+        self.tip = None
+        self.last_iid = None
+        tree.bind("<Motion>", self._on_motion, add="+")
+        tree.bind("<Leave>", self._hide, add="+")
+        tree.bind("<ButtonPress>", self._hide, add="+")
+        tree.bind("<MouseWheel>", self._hide, add="+")
+
+    def _on_motion(self, event):
+        try:
+            iid = self.tree.identify_row(event.y)
+        except Exception:
+            return
+        if not iid or iid == "__total__":
+            self._hide()
+            return
+        if iid == self.last_iid and self.tip is not None:
+            return
+        self.last_iid = iid
+        self._hide_window()
+        try:
+            text = self.text_func(iid)
+        except Exception:
+            text = ""
+        if not text:
+            return
+        x = self.tree.winfo_rootx() + event.x + 18
+        y = self.tree.winfo_rooty() + event.y + 20
+        tip = tk.Toplevel(self.tree)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except Exception:
+            pass
+        label = tk.Label(
+            tip, text=text, justify=tk.LEFT, background="#FFFCE0", foreground="#1F2937",
+            relief=tk.SOLID, borderwidth=1, font=(FONT_FAMILY, 9), padx=8, pady=6, wraplength=460,
+        )
+        label.pack()
+        tip.update_idletasks()
+        w, h = tip.winfo_width(), tip.winfo_height()
+        sw, sh = tip.winfo_screenwidth(), tip.winfo_screenheight()
+        if x + w > sw - 8:
+            x = max(8, sw - w - 8)
+        if y + h > sh - 8:
+            y = max(8, event.y_root - h - 14)
+        tip.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.tip = tip
+
+    def _hide_window(self):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+    def _hide(self, event=None):
+        self.last_iid = None
+        self._hide_window()
 
 
 class AppTimeTracker:
@@ -620,7 +989,8 @@ class AppTimeTracker:
                 if name and name not in tracked and name not in hidden]
         rows.sort(key=lambda x: x[1], reverse=True)
         for name, mem in rows:
-            self.program_tree.insert("", tk.END, iid=name, values=(name, f"{mem:.1f} MB"))
+            self.program_tree.insert("", tk.END, iid=name,
+                                     values=(self.program_display_name(name), f"{mem:.1f} MB"))
             if name in selected and self.program_tree.exists(name):
                 self.program_tree.selection_add(name)
 
@@ -713,9 +1083,149 @@ class AppTimeTracker:
         self.mark_scheme_modified()
         self.set_status(f"已移出 {len(selected)} 个程序")
 
+    # -----------------------------------------------------------------------
+    # 程序中文说明（列表显示 / 悬停提示 / 右键解释）
+    # -----------------------------------------------------------------------
+
+    def program_display_name(self, program):
+        """列表显示名：程序名 (说明)。用户备注优先，其次内置词典/规则推测，都没有就只显示原名"""
+        note = (self.program_notes.get(program) or "").strip()
+        if note:
+            return f"{program} ({note})"
+        zh, _desc, _builtin = classify_program(program)
+        if zh:
+            # 列表里只显示主名称，去掉括号补充（如「WPS Office（文字/主程序）」→「WPS Office」），完整说明在悬停提示里
+            short_zh = zh.split("（")[0].strip() or zh
+            stem = program[:-4] if program.lower().endswith(".exe") else program
+            if short_zh.lower() == program.lower() or short_zh.lower() == stem.lower():
+                return program  # 说明和程序名本身重复时不再重复显示
+            return f"{program} ({short_zh})"
+        return program
+
+    def program_tooltip_text(self, program):
+        """悬停气泡文字：中文名 + 详细说明 + 我的备注"""
+        zh, desc, builtin = classify_program(program)
+        note = (self.program_notes.get(program) or "").strip()
+        lines = [program]
+        if zh:
+            tag = "" if builtin else "（按文件名推测）"
+            lines.append(f"中文：{zh}{tag}")
+        else:
+            lines.append("中文：内置词典暂未收录")
+        if desc:
+            lines.append(desc)
+        if note:
+            lines.append(f"我的备注：{note}")
+        if not zh and not note:
+            lines.append("可右键该行选择「这是什么程序？」查看说明，或添加自己的备注。")
+        return "\n".join(lines)
+
+    def explain_program_dialog(self, program, parent=None):
+        """「这是什么程序？」说明对话框（自绘窗口，宽度固定并自动换行，避免系统弹窗把长文本挤成一条）"""
+        zh, desc, builtin = classify_program(program)
+        note = (self.program_notes.get(program) or "").strip()
+        parent = parent or self.root
+        win = tk.Toplevel(parent)
+        win.title("这是什么程序")
+        win.transient(parent)
+        win.resizable(False, False)
+        if self.icon_path:
+            try:
+                win.iconbitmap(self.icon_path)
+            except Exception:
+                pass
+        frame = ttk.Frame(win, padding=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text=program, font=(FONT_FAMILY, 13, "bold")).pack(anchor=tk.W)
+        if zh:
+            tag = "内置词典" if builtin else "按文件名推测，仅供参考"
+            zh_text = f"{zh}　（{tag}）"
+        else:
+            zh_text = "内置词典暂未收录这个程序名"
+        ttk.Label(frame, text=zh_text, font=(FONT_FAMILY, 10), foreground="#0F766E").pack(anchor=tk.W, pady=(2, 10))
+
+        if desc:
+            ttk.Label(frame, text="它是什么", font=(FONT_FAMILY, 9, "bold")).pack(anchor=tk.W)
+            ttk.Label(frame, text=desc, wraplength=430, justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 10))
+        if note:
+            ttk.Label(frame, text="我的备注", font=(FONT_FAMILY, 9, "bold")).pack(anchor=tk.W)
+            ttk.Label(frame, text=note, wraplength=430, justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 10))
+        if not zh and not note:
+            ttk.Label(frame, text="这个程序名不在内置词典里，也看不出常见的英文命名规律（如 update、service、helper）。\n"
+                                  "可以点「添加/编辑备注…」自己记一笔，下次看列表时就会显示你的中文备注。",
+                      wraplength=430, justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 10))
+
+        tip = ttk.Label(frame, foreground="#6B7280", wraplength=430, justify=tk.LEFT,
+                        text="提示：不确定的程序不要随意结束，尤其是 C:\\Windows 目录下的系统进程。\n"
+                             "如果只是不想在列表里看到它：选中后点「隐藏选中」即可，不影响统计。")
+        tip.pack(anchor=tk.W, pady=(2, 12))
+        ttk.Button(frame, text="知道了", command=win.destroy).pack(anchor=tk.E)
+        win.bind("<Return>", lambda e: win.destroy())
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        # 居中显示在主窗口上方
+        try:
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+            win.geometry(f"+{max(0, px + (pw - w) // 2)}+{max(0, py + (ph - h) // 3)}")
+        except Exception:
+            pass
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+        return win
+
+    def edit_note_dialog(self, program, parent=None):
+        """给某个程序添加/修改/清除备注"""
+        new_note = simpledialog.askstring(
+            "编辑备注", f"请输入 '{program}' 的备注（留空则清除；备注会显示在程序名后面）:",
+            parent=parent or self.root, initialvalue=self.program_notes.get(program, "")
+        )
+        if new_note is None:
+            return
+        if new_note.strip():
+            self.program_notes[program] = new_note.strip()
+        else:
+            self.program_notes.pop(program, None)
+        self.save_notes()
+        self.update_tracking_display()
+        self.update_program_list()
+        self.set_status(f"已更新 {program} 的备注")
+
+    def on_tree_right_click(self, event, tree, allow_track=False):
+        iid = tree.identify_row(event.y)
+        if not iid or iid == "__total__":
+            return
+        if iid not in tree.selection():
+            tree.selection_set(iid)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="这是什么程序？", command=lambda: self.explain_program_dialog(iid))
+        menu.add_command(label="添加/编辑备注…", command=lambda: self.edit_note_dialog(iid))
+        if self.program_notes.get(iid):
+            menu.add_command(label="清除我的备注", command=lambda: self._clear_note(iid))
+        if allow_track:
+            menu.add_separator()
+            menu.add_command(label="添加到监控", command=self.add_to_tracking)
+            menu.add_command(label="隐藏选中", command=self.hide_selected_programs)
+        else:
+            menu.add_separator()
+            menu.add_command(label="移出监控", command=self.remove_from_tracking)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _clear_note(self, program):
+        if self.program_notes.pop(program, None) is not None:
+            self.save_notes()
+            self.update_tracking_display()
+            self.update_program_list()
+            self.set_status(f"已清除 {program} 的备注")
+
     def _tracking_values(self, program, data):
-        note = self.program_notes.get(program, "")
-        display_name = f"{program} ({note})" if note else program
+        display_name = self.program_display_name(program)
         return (
             display_name,
             "后台" if data["type"] == "background" else "前台",
@@ -898,13 +1408,19 @@ class AppTimeTracker:
         sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=listbox.yview)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         listbox.configure(yscrollcommand=sb.set)
-        for program in sorted(self.hidden_programs):
-            listbox.insert(tk.END, program)
+        current_names = []
+
+        def fill_list():
+            listbox.delete(0, tk.END)
+            current_names.clear()
+            for program in sorted(self.hidden_programs):
+                current_names.append(program)  # 列表框显示带中文说明，内部仍按原始程序名处理
+                listbox.insert(tk.END, self.program_display_name(program))
+
+        fill_list()
 
         def refresh():
-            listbox.delete(0, tk.END)
-            for program in sorted(self.hidden_programs):
-                listbox.insert(tk.END, program)
+            fill_list()
             status_label.config(text=f"共隐藏 {len(self.hidden_programs)} 个程序")
             self.update_program_list()
 
@@ -913,7 +1429,7 @@ class AppTimeTracker:
             if not indices:
                 messagebox.showwarning("警告", "请先选择要恢复显示的程序", parent=win)
                 return
-            names = [listbox.get(i) for i in indices]
+            names = [current_names[i] for i in indices if i < len(current_names)]
             self.hidden_programs.difference_update(names)
             refresh()
             messagebox.showinfo("成功", f"已恢复显示 {len(names)} 个程序", parent=win)
@@ -937,7 +1453,7 @@ class AppTimeTracker:
     def manage_notes(self):
         win = tk.Toplevel(self.root)
         win.title("管理程序备注")
-        win.geometry("720x500")
+        win.geometry("800x520")
         win.transient(self.root)
         if self.icon_path:
             try:
@@ -956,14 +1472,18 @@ class AppTimeTracker:
         search_entry = ttk.Entry(search_frame, textvariable=search_var, width=22)
         search_entry.pack(side=tk.LEFT)
 
-        columns = ("程序名", "备注")
-        tree = ttk.Treeview(main, columns=columns, show="headings")
+        columns = ("程序名", "中文说明（内置）", "我的备注")
+        list_frame = ttk.Frame(main)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        tree = ttk.Treeview(list_frame, columns=columns, show="headings")
         tree.heading("程序名", text="程序名")
-        tree.heading("备注", text="备注")
-        tree.column("程序名", width=230)
-        tree.column("备注", width=400)
+        tree.heading("中文说明（内置）", text="中文说明（内置，仅供参考）")
+        tree.heading("我的备注", text="我的备注（优先显示）")
+        tree.column("程序名", width=200)
+        tree.column("中文说明（内置）", width=260)
+        tree.column("我的备注", width=220)
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb = ttk.Scrollbar(main, orient=tk.VERTICAL, command=tree.yview)
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=tree.yview)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         tree.configure(yscrollcommand=sb.set)
         tree.tag_configure("match", background="#FFF6C8")
@@ -979,20 +1499,23 @@ class AppTimeTracker:
             for item in tree.get_children():
                 tree.delete(item)
             for program in all_program_names():
-                tree.insert("", tk.END, iid=program, values=(program, self.program_notes.get(program, "")))
-            status_label.config(text=f"共 {len(self.program_notes)} 个程序有备注")
+                zh, _desc, _builtin = classify_program(program)
+                tree.insert("", tk.END, iid=program,
+                            values=(program, zh or "—（暂未收录）—", self.program_notes.get(program, "")))
+            status_label.config(text=f"共 {len(self.program_notes)} 个程序有备注（中文说明由内置词典提供，我的备注优先显示）")
 
         def perform_search(*args):
             key = search_var.get().strip().lower()
             for item in tree.get_children():
                 vals = tree.item(item, "values")
-                hit = (not key) or key in vals[0].lower() or key in vals[1].lower()
+                zh, _d, _b = classify_program(item)
+                hay = " ".join(vals) + " " + zh
+                hit = (not key) or key in hay.lower()
                 tree.item(item, tags=("match",) if (key and hit) else (() if not key else ("nomatch",)))
                 if key and hit:
                     tree.see(item)
 
         search_var.trace_add("write", perform_search)
-        refresh()
 
         def add_or_edit():
             selected = tree.selection()
@@ -1030,6 +1553,7 @@ class AppTimeTracker:
         ttk.Button(btn, text="删除备注", command=delete_note).pack(side=tk.LEFT)
         status_label = ttk.Label(main, text=f"共 {len(self.program_notes)} 个程序有备注")
         status_label.pack(pady=(8, 0))
+        refresh()  # 必须在 status_label 创建之后刷新，否则刷新时找不到状态栏会报错
 
     # -----------------------------------------------------------------------
     # 统计报表
@@ -1127,9 +1651,10 @@ class AppTimeTracker:
             try:
                 with open(path, "w", encoding="utf-8-sig", newline="") as f:
                     w = csv.writer(f)
-                    w.writerow(["程序名", "备注", "总时间", "前台时间", "后台时间"])
+                    w.writerow(["程序名", "备注", "程序说明", "总时间", "前台时间", "后台时间"])
                     for program, (display, total, fg, bg) in rows:
-                        w.writerow([program, self.program_notes.get(program, ""),
+                        zh = classify_program(program)[0]
+                        w.writerow([program, self.program_notes.get(program, ""), zh,
                                     format_time(total), format_time(fg), format_time(bg)])
                 messagebox.showinfo("成功", f"已导出 {len(rows)} 条记录到：\n{path}", parent=parent)
             except Exception as e:
@@ -1167,8 +1692,7 @@ class AppTimeTracker:
 
         rows = []
         for program, (total, fg, bg) in program_stats.items():
-            note = self.program_notes.get(program, "")
-            display = f"{program} ({note})" if note else program
+            display = self.program_display_name(program)
             if keyword and keyword not in display.lower():
                 continue
             rows.append((program, (display, total, fg, bg)))
@@ -1559,7 +2083,7 @@ class AppTimeTracker:
         self.progress_bar = ttk.Progressbar(self.banner_frame, variable=self.progress_var, maximum=1.0)
 
         # 运行中的程序列表
-        list_frame = ttk.LabelFrame(main, text="当前运行的程序（按内存占用排序，双击可启动）", padding=5)
+        list_frame = ttk.LabelFrame(main, text="当前运行的程序（按内存占用排序；悬停看中文说明，右键查看「这是什么程序」；双击可启动）", padding=5)
         list_frame.grid(row=1, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 8))
         list_frame.columnconfigure(0, weight=1)
         list_frame.rowconfigure(0, weight=1)
@@ -1572,6 +2096,8 @@ class AppTimeTracker:
         self.program_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         self.program_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.program_tree))
         self.program_tree.bind("<Double-1>", self.on_program_double_click)
+        self.program_tree.bind("<Button-3>", lambda e: self.on_tree_right_click(e, self.program_tree, allow_track=True))
+        self.program_tooltip = TreeTooltip(self.program_tree, self.program_tooltip_text)
         sb1 = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.program_tree.yview)
         sb1.grid(row=0, column=1, sticky=(tk.N, tk.S))
         self.program_tree.configure(yscrollcommand=sb1.set)
@@ -1599,7 +2125,7 @@ class AppTimeTracker:
                         command=lambda: setattr(self, "auto_refresh", self.auto_refresh_var.get())).grid(row=0, column=8)
 
         # 监控列表
-        track_frame = ttk.LabelFrame(main, text="监控中的程序（实时更新）", padding=5)
+        track_frame = ttk.LabelFrame(main, text="监控中的程序（实时更新 · 悬停看中文说明 · 右键管理备注）", padding=5)
         track_frame.grid(row=3, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 8))
         track_frame.columnconfigure(0, weight=1)
         track_frame.rowconfigure(0, weight=1)
@@ -1612,6 +2138,8 @@ class AppTimeTracker:
         self.tracking_tree.tag_configure("highlight", background="#FFE066")
         self.tracking_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         self.tracking_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.tracking_tree))
+        self.tracking_tree.bind("<Button-3>", lambda e: self.on_tree_right_click(e, self.tracking_tree, allow_track=False))
+        self.tracking_tooltip = TreeTooltip(self.tracking_tree, self.program_tooltip_text)
         sb2 = ttk.Scrollbar(track_frame, orient=tk.VERTICAL, command=self.tracking_tree.yview)
         sb2.grid(row=0, column=1, sticky=(tk.N, tk.S))
         self.tracking_tree.configure(yscrollcommand=sb2.set)

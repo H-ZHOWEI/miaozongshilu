@@ -1,9 +1,9 @@
 {
-  "version": "1.1.0",
+  "version": "1.1.1",
   "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaozongshilu/main/dist/%E5%96%B5%E8%B8%AA%E6%97%B6%E5%BD%95.exe",
-  "notes": "重构计时引擎，修复休眠/跨午夜串时；新增数据体检与一键修复；统计报表支持合计、筛选与导出 CSV；界面增量刷新不闪烁；新增自动备份与内置检查更新。",
-  "sha256": "131540fd538cc668b1ce028aaff770bf4a4f8e30f4cd5fabf6cb133be3016b44",
-  "size": 31130011,
+  "notes": "程序名旁直接显示中文说明（内置 176 条常见程序词典 + 命名规律推测），再也不用猜英文进程是什么；悬停气泡、右键「这是什么程序？」、备注管理对照表；统计与 CSV 也带中文说明。",
+  "sha256": "3bd93602740adad38b40b1acf6a90d2364476aa3a27a1020a66a5f6552c2f547",
+  "size": 31149126,
   "pub_date": "2026-12-26",
   "mandatory": false
 }
