@@ -1,1514 +1,1701 @@
-import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
-import psutil
-import time
-import threading
+# -*- coding: utf-8 -*-
+"""喵踪时录 v1.1.0 —— Windows 程序使用时长统计工具
+
+作者：爱吃蟹黄先生
+优化要点：
+1. 精确计时：monotonic 计时 + 跨天按日拆分 + 真实采样间隔归属 + ctypes 获取前台窗口（零 pywin32 依赖）
+2. 数据安全：exe 所在目录为数据目录（兼容旧 cwd 数据）、原子写盘、自动滚动备份、异常日志
+3. 交互修复：增量刷新消除闪烁、隐藏恢复索引修复、备注解析用 iid 不再截断、统计合计/导出/搜索
+4. 内置更新：常驻版本号 + 启动静默检查 + 非模态横幅 + 分段下载校验 + 程序内自替换
+"""
+
+import ctypes
 import json
 import os
-from datetime import datetime, timedelta
+import shutil
+import socket
 import subprocess
 import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime, timedelta
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import psutil
 import pystray
 from PIL import Image, ImageDraw
-import socket
+
+try:
+    from updater import AppUpdater, cleanup_old_mei
+except ImportError:  # 兼容旧的单文件打包方式
+    AppUpdater = None
+    cleanup_old_mei = lambda *a, **kw: None
+
+APP_NAME = "喵踪时录"
+APP_VERSION = "1.1.0"
+DATA_FILES = ("program_times.json", "tracking_schemes.json", "hidden_programs.json", "program_notes.json")
+FONT_FAMILY = "Microsoft YaHei UI"
+MAX_TICK_DELTA = 5.0          # 超过 5 秒视为休眠/挂起，不按真实间隔计入
+SAVE_INTERVAL = 20            # 自动保存间隔（秒）
+LIST_REFRESH_INTERVAL = 5     # 程序列表自动刷新间隔（秒）
+BACKUP_KEEP = 3               # 每个数据文件保留的自动备份份数
+
+
+# ---------------------------------------------------------------------------
+# 通用工具函数
+# ---------------------------------------------------------------------------
+
+def get_data_dir():
+    """数据统一放在 exe（或源码）所在目录，与操作说明保持一致"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_icon_path():
+    candidates = [
+        os.path.join(get_data_dir(), "application-note.ico"),
+        os.path.join(os.path.dirname(os.path.abspath(getattr(sys, "_MEIPASS", ""))), "application-note.ico"),
+        "application-note.ico",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return ""
+
+
+def safe_json_load(path, default):
+    try:
+        if not os.path.exists(path):
+            return default
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except Exception as e:
+        try:
+            log_message(f"读取 {os.path.basename(path)} 失败，已使用默认值：{e}", "WARN")
+        except Exception:
+            pass
+        return default
+
+
+def atomic_write_json(path, obj):
+    """先写临时文件再原子替换，避免写一半崩溃导致数据损坏"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def rotate_backup(path, keep=BACKUP_KEEP):
+    """保存前滚动备份，最多保留 keep 份"""
+    if not os.path.exists(path):
+        return
+    backup_dir = os.path.join(os.path.dirname(path), "自动备份")
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+        base = os.path.basename(path)
+        for i in range(keep - 1, 0, -1):
+            src = os.path.join(backup_dir, f"{base}.{i}.bak")
+            dst = os.path.join(backup_dir, f"{base}.{i + 1}.bak")
+            if os.path.exists(src):
+                os.replace(src, dst)
+        shutil.copy2(path, os.path.join(backup_dir, f"{base}.1.bak"))
+    except Exception:
+        pass  # 备份失败不阻断主保存
+
+
+def log_message(msg, level="INFO"):
+    try:
+        path = os.path.join(get_data_dir(), "喵踪时录.log")
+        line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {level} {msg}\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+        if os.path.getsize(path) > 512 * 1024:
+            with open(path, "r", encoding="utf-8") as f:
+                tail = f.read()[-128 * 1024:]
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(tail)
+    except Exception:
+        pass
+
+
+def get_foreground_process_name():
+    """通过 Windows API 获取当前活动窗口进程名，无需 pywin32"""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        return psutil.Process(pid.value).name() or None
+    except Exception:
+        return None
+
+
+def get_running_processes():
+    """一次遍历拿到所有进程名与内存占用（MB）"""
+    result = {}
+    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            info = proc.info
+            name = info["name"]
+            if not name:  # 个别受保护进程可能返回空名，不能作为 Treeview iid
+                continue
+            mem = (info["memory_info"].rss / (1024 * 1024)) if info["memory_info"] else 0.0
+            if name in result:
+                result[name] += mem
+            else:
+                result[name] = mem
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return result
+
+
+def format_time(seconds):
+    """将秒数格式化为 时:分:秒"""
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+
+
+def parse_time_to_seconds(text):
+    try:
+        h, m, s = map(int, str(text).split(":"))
+        return h * 3600 + m * 60 + s
+    except Exception:
+        return 0
 
 
 class AppTimeTracker:
     def __init__(self, root):
         self.root = root
-        self.root.title("喵踪时录 - 版权所有 © 爱吃蟹黄先生")
-        self.root.geometry("900x700")
+        self.root.title(f"{APP_NAME} v{APP_VERSION} - 版权所有 © 爱吃蟹黄先生")
+        self.root.geometry("980x720")
+        self.root.minsize(880, 620)
+        self.icon_path = get_icon_path()
+        if self.icon_path:
+            try:
+                self.root.iconbitmap(self.icon_path)
+            except Exception:
+                pass
 
-        # 检查是否已经有实例在运行
+        # 单实例检查（必须在创建其他窗口前）
         if self.is_already_running():
-            messagebox.showwarning("警告", "喵踪时录已经在运行中！")
+            messagebox.showwarning("提示", f"{APP_NAME} 已经在运行中！\n可在系统托盘找到它，或右键托盘图标退出。")
             sys.exit(1)
 
-        # 设置程序图标
-        self.icon_path = self.get_icon_path()
-        try:
-            self.root.iconbitmap(self.icon_path)
-        except:
-            print("无法加载图标文件，程序将继续运行但没有自定义图标")
+        self.data_dir = get_data_dir()
+        log_message(f"启动 {APP_NAME} v{APP_VERSION}，数据目录：{self.data_dir}")
+        self._migrate_legacy_files()
+        cleanup_old_mei()
 
-        # 存储程序使用时间的数据
-        self.programs = {}  # 全局程序时间数据
-        self.tracking_programs = {}  # 当前方案中监控的程序
+        # 数据状态
+        self.programs = {}           # 全局程序时间数据
+        self.tracking_programs = {}  # 当前方案监控的程序
+        self.tracking_row_ids = {}   # program -> Treeview iid（即程序名本身）
         self.is_tracking = False
         self.tracking_thread = None
         self.current_scheme = "default"
         self.schemes = {}
-        self.last_save_time = time.time()  # 记录上次保存时间
-        self.tracking_lock = threading.Lock()  # 添加锁来保护数据访问
-        self.hidden_programs = set()  # 存储被隐藏的程序名称
-        # 存储程序备注的数据 - 提前初始化
-        self.program_notes = {}  # 程序名 -> 备注
+        self.hidden_programs = set()
+        self.program_notes = {}
+        self.scheme_modified = False
+        self.last_highlighted_program = None
+        self.highlight_timer = None
+        self.auto_refresh = True
+        self.process_snapshot = {}
+        self.last_list_refresh = 0.0
+        self.last_save_time = time.time()
+        self.last_tick_mono = time.monotonic()
+        self.last_tick_dt = datetime.now()
+        self.tracking_lock = threading.Lock()
+        self.save_lock = threading.Lock()
 
-        # 新增：方案修改状态跟踪
-        self.scheme_modified = False  # 标记当前方案是否被修改
-        self.last_highlighted_program = None  # 最后高亮的程序
-        self.highlight_timer = None  # 高亮定时器
-
-        # 托盘图标相关
+        # 托盘与退出
         self.tray_icon = None
+        self.tray_thread = None
         self.is_minimized_to_tray = False
-        self.shutting_down = False  # 添加关闭标志
-        self.tray_thread = None  # 托盘图标线程
+        self.shutting_down = False
+        self.socket = None
 
-        # 创建界面
+        # 更新器
+        self.updater = AppUpdater(APP_VERSION, data_dir=self.data_dir) if AppUpdater else None
+        self.update_cancel = threading.Event()
+        self.update_checking = False
+        self.skipped_version = None
+
         self.create_widgets()
-
-        # 加载之前的数据和方案
         self.load_data()
         self.load_schemes()
         self.load_hidden_programs()
-        # 加载备注数据 - 提前加载
         self.load_notes()
-
-        # 应用当前方案
+        anomalies = self.detect_data_anomalies()
+        if anomalies:
+            log_message(f"检测到 {len(anomalies)} 天历史数据存在旧版计时异常，已显示「数据体检」入口", "WARN")
+            try:
+                ttk.Style().configure("Warn.TButton", foreground="#B45309")
+                self.health_button.configure(text=f"数据体检({len(anomalies)})", style="Warn.TButton")
+            except Exception:
+                self.health_button.configure(text=f"数据体检({len(anomalies)})")
+            self.health_button.pack(side=tk.LEFT, padx=(0, 8), before=self.scheme_sep_label)
         self.apply_current_scheme()
-
-        # 更新程序列表
         self.update_program_list()
-
-        # 默认开始监控
         self.start_tracking_automatically()
 
-        # 修改窗口关闭行为
         self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
-
-        # 创建托盘图标并启动
         self.create_and_start_tray_icon()
 
-    def on_window_close(self):
-        """窗口关闭事件处理"""
-        if self.scheme_modified:
-            response = messagebox.askyesnocancel("保存方案",
-                                                 "当前方案已修改，是否保存？\n\n"
-                                                 "是 - 保存并退出\n"
-                                                 "否 - 不保存退出\n"
-                                                 "取消 - 返回程序")
-            if response is None:  # 取消
-                return
-            elif response:  # 是
-                self.save_current_scheme()
+        # 启动 2 秒后静默检查更新（不打断使用）
+        self.root.after(2000, self.silent_check_update)
 
-        # 如果用户没有取消，则最小化到托盘
-        self.minimize_to_tray()
-
-    def mark_scheme_modified(self):
-        """标记方案已被修改"""
-        self.scheme_modified = True
-        # 在方案名称后添加星号表示未保存
-        current_scheme = self.scheme_combo.get()
-        if not current_scheme.endswith(' *'):
-            self.scheme_combo.set(current_scheme + ' *')
-
-    def clear_scheme_modified(self):
-        """清除方案修改标记"""
-        self.scheme_modified = False
-        # 移除方案名称后的星号
-        current_scheme = self.scheme_combo.get()
-        if current_scheme.endswith(' *'):
-            self.scheme_combo.set(current_scheme.replace(' *', ''))
-
-    def highlight_program(self, program_name):
-        """高亮显示指定程序"""
-        # 取消之前的高亮
-        self.clear_highlight()
-
-        # 记录当前高亮的程序
-        self.last_highlighted_program = program_name
-
-        # 在两个Treeview中高亮匹配的程序
-        self.highlight_in_treeview(self.program_tree, program_name)
-        self.highlight_in_treeview(self.tracking_tree, program_name)
-
-        # 设置1分钟后取消高亮
-        self.highlight_timer = self.root.after(60000, self.clear_highlight)
-
-    def highlight_in_treeview(self, treeview, program_name):
-        """在指定Treeview中高亮程序"""
-        for item in treeview.get_children():
-            values = treeview.item(item)["values"]
-            if values:  # 确保有值
-                display_name = values[0]
-                # 提取原始程序名（去掉备注部分）
-                raw_name = display_name.split(" (")[0] if " (" in display_name else display_name
-                if raw_name == program_name:
-                    treeview.item(item, tags=('highlight',))
-                    treeview.see(item)  # 滚动到可见位置
-                    # 强制更新显示
-                    treeview.update_idletasks()
-
-    def clear_highlight(self):
-        """清除所有高亮"""
-        if self.highlight_timer:
-            self.root.after_cancel(self.highlight_timer)
-            self.highlight_timer = None
-
-        self.last_highlighted_program = None
-
-        # 清除两个Treeview的高亮
-        for treeview in [self.program_tree, self.tracking_tree]:
-            for item in treeview.get_children():
-                treeview.item(item, tags=())
-            # 强制更新显示
-            treeview.update_idletasks()
-
-    def on_treeview_click(self, event, treeview):
-        """Treeview点击事件处理"""
-        # 获取点击的项目
-        item = treeview.identify_row(event.y)
-        if item:
-            # 获取程序名
-            values = treeview.item(item)["values"]
-            if values:
-                program_name = values[0]
-                # 提取原始程序名（去掉备注部分）
-                if " (" in program_name:
-                    program_name = program_name.split(" (")[0]
-
-                # 高亮该程序
-                self.highlight_program(program_name)
-
-    def get_icon_path(self):
-        """获取图标文件路径"""
-        # 首先检查当前目录
-        if os.path.exists("application-note.ico"):
-            return "application-note.ico"
-
-        # 检查打包后的路径
-        try:
-            # 移除这里的 import 语句，因为已经在文件开头导入了
-            base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-            icon_path = os.path.join(base_path, "application-note.ico")
-            if os.path.exists(icon_path):
-                return icon_path
-        except:
-            pass
-
-        # 如果都没有找到，返回一个默认路径（虽然可能不存在）
-        return "application-note.ico"
+    # -----------------------------------------------------------------------
+    # 单实例、路径与数据文件
+    # -----------------------------------------------------------------------
 
     def is_already_running(self):
-        """检查是否已经有实例在运行"""
         try:
-            # 使用socket端口绑定方式来检查单实例
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.bind(('localhost', 24389))  # 使用一个特定的端口
+            self.socket.bind(("127.0.0.1", 24389))
             return False
         except socket.error:
-            # 如果端口已被占用，说明已经有实例在运行
+            if self.socket:
+                try:
+                    self.socket.close()
+                except Exception:
+                    pass
+                self.socket = None
             return True
 
-    def create_and_start_tray_icon(self):
-        """创建并启动系统托盘图标"""
+    def _migrate_legacy_files(self):
+        """旧版本用相对路径（cwd）存数据，若 exe 目录没有则自动迁移过来"""
+        cwd = os.path.abspath(os.getcwd())
+        if cwd == self.data_dir:
+            return
+        for name in DATA_FILES:
+            src, dst = os.path.join(cwd, name), os.path.join(self.data_dir, name)
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    shutil.copy2(src, dst)
+                    log_message(f"已迁移旧数据文件：{src} -> {dst}")
+                except Exception as e:
+                    log_message(f"迁移 {name} 失败：{e}", "WARN")
+
+    def _path(self, name):
+        return os.path.join(self.data_dir, name)
+
+    def load_data(self):
+        data = safe_json_load(self._path("program_times.json"), {})
+        for program, program_data in data.items():
+            if not isinstance(program_data, dict):
+                continue
+            self.programs[program] = {
+                "total_time": float(program_data.get("total_time", 0) or 0),
+                "foreground_time": float(program_data.get("foreground_time", 0) or 0),
+                "background_time": float(program_data.get("background_time", 0) or 0),
+                "daily_data": program_data.get("daily_data", {}) or {},
+            }
+
+    def save_data(self):
+        with self.save_lock:
+            path = self._path("program_times.json")
+            try:
+                rotate_backup(path)
+                atomic_write_json(path, self.programs)
+            except Exception as e:
+                log_message(f"保存 program_times.json 失败：{e}", "ERROR")
+
+    def load_schemes(self):
+        data = safe_json_load(self._path("tracking_schemes.json"), {})
+        self.schemes = data.get("schemes", {}) if isinstance(data, dict) else {}
+        self.current_scheme = data.get("current_scheme", "default") if isinstance(data, dict) else "default"
+        if hasattr(self, "scheme_combo"):
+            self.scheme_combo["values"] = list(self.schemes.keys())
+            if self.current_scheme in self.schemes:
+                self.scheme_combo.set(self.current_scheme)
+            elif self.schemes:
+                self.current_scheme = next(iter(self.schemes))
+                self.scheme_combo.set(self.current_scheme)
+
+    def save_schemes_to_file(self):
+        with self.save_lock:
+            path = self._path("tracking_schemes.json")
+            try:
+                rotate_backup(path)
+                atomic_write_json(path, {"schemes": self.schemes, "current_scheme": self.current_scheme})
+            except Exception as e:
+                log_message(f"保存方案失败：{e}", "ERROR")
+
+    def load_hidden_programs(self):
+        data = safe_json_load(self._path("hidden_programs.json"), [])
+        self.hidden_programs = set(data) if isinstance(data, list) else set()
+
+    def save_hidden_programs(self):
+        with self.save_lock:
+            path = self._path("hidden_programs.json")
+            try:
+                rotate_backup(path)
+                atomic_write_json(path, sorted(self.hidden_programs))
+            except Exception as e:
+                log_message(f"保存隐藏列表失败：{e}", "ERROR")
+
+    def load_notes(self):
+        self.program_notes = safe_json_load(self._path("program_notes.json"), {})
+
+    def save_notes(self):
+        with self.save_lock:
+            path = self._path("program_notes.json")
+            try:
+                rotate_backup(path)
+                atomic_write_json(path, self.program_notes)
+            except Exception as e:
+                log_message(f"保存备注失败：{e}", "ERROR")
+
+    # -----------------------------------------------------------------------
+    # 线程安全的 GUI 调度
+    # -----------------------------------------------------------------------
+
+    def ui_call(self, fn, *args, **kwargs):
+        """供托盘线程等调用，安全切回 GUI 线程"""
         try:
-            # 尝试加载图标文件
-            if os.path.exists(self.icon_path):
+            self.root.after(0, lambda: fn(*args, **kwargs))
+        except Exception:
+            pass
+
+    # -----------------------------------------------------------------------
+    # 托盘
+    # -----------------------------------------------------------------------
+
+    def create_and_start_tray_icon(self):
+        try:
+            if self.icon_path and os.path.exists(self.icon_path):
                 image = Image.open(self.icon_path)
             else:
-                # 如果图标文件不存在，创建一个简单的图标
-                image = Image.new('RGB', (64, 64), color='white')
-                draw = ImageDraw.Draw(image)
-                draw.rectangle([16, 16, 48, 48], fill='blue')
+                image = Image.new("RGB", (64, 64), color="white")
+                ImageDraw.Draw(image).rectangle([16, 16, 48, 48], fill="#00A985")
 
-            # 创建托盘菜单
+            def toggle_from_tray(icon=None, item=None):
+                self.ui_call(self.toggle_tracking)
+
             menu = pystray.Menu(
                 pystray.MenuItem("显示窗口", self.show_window),
-                pystray.MenuItem("退出", self.quit_application)
+                pystray.MenuItem("查看统计", lambda icon, item: self.ui_call(self.show_statistics)),
+                pystray.MenuItem("开始/暂停监控", toggle_from_tray),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("退出", self.quit_application),
             )
-
-            # 创建托盘图标
-            self.tray_icon = pystray.Icon("喵踪时录", image, "喵踪时录", menu)
-
-            # 在单独的线程中启动托盘图标
-            self.tray_thread = threading.Thread(target=self.run_tray_icon, daemon=True)
+            self.tray_icon = pystray.Icon(APP_NAME, image, APP_NAME, menu)
+            self.tray_thread = threading.Thread(target=self._run_tray, daemon=True)
             self.tray_thread.start()
-
         except Exception as e:
-            print(f"创建托盘图标失败: {e}")
+            log_message(f"创建托盘图标失败：{e}", "WARN")
             self.tray_icon = None
 
-    def run_tray_icon(self):
-        """运行托盘图标（在单独的线程中）"""
+    def _run_tray(self):
         try:
             if self.tray_icon:
                 self.tray_icon.run()
         except Exception as e:
-            print(f"托盘图标运行错误: {e}")
+            log_message(f"托盘运行错误：{e}", "WARN")
 
     def minimize_to_tray(self):
-        """最小化到系统托盘"""
-        self.root.withdraw()  # 隐藏窗口
+        self.root.withdraw()
         self.is_minimized_to_tray = True
-        self.status_var.set("程序已最小化到系统托盘")
+        self.status_var.set("已最小化到系统托盘，仍在继续计时")
 
     def show_window(self, icon=None, item=None):
-        """从托盘显示窗口"""
-        # 注意：这个方法会在托盘图标的线程中被调用
-        # 使用 after 方法在 GUI 线程中执行窗口显示操作
-        self.root.after(0, self._show_window_delayed)
+        self.ui_call(self._show_window_delayed)
 
     def _show_window_delayed(self):
-        """延迟显示窗口（在GUI线程中执行）"""
-        self.root.deiconify()  # 显示窗口
-        self.root.lift()  # 置于顶层
-        self.root.focus_force()  # 获取焦点
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
         self.is_minimized_to_tray = False
         self.status_var.set("窗口已显示")
 
     def quit_application(self, icon=None, item=None):
-        """退出应用程序"""
-        # 设置关闭标志
         self.shutting_down = True
-
-        # 在主线程中安排退出
-        self.root.after(0, self._safe_quit)
+        self.ui_call(self._safe_quit)
 
     def _safe_quit(self):
-        """安全退出应用程序（在主线程中执行）"""
-        # 检查方案是否修改
         if self.scheme_modified:
-            response = messagebox.askyesnocancel("保存方案",
-                                                 "当前方案已修改，是否保存？\n\n"
-                                                 "是 - 保存并退出\n"
-                                                 "否 - 不保存退出\n"
-                                                 "取消 - 返回程序")
-            if response is None:  # 取消
+            response = messagebox.askyesnocancel(
+                "保存方案",
+                "当前方案已修改，是否保存？\n\n是 - 保存并退出\n否 - 不保存退出\n取消 - 返回程序",
+            )
+            if response is None:
+                self.shutting_down = False
                 return
-            elif response:  # 是
-                self.save_current_scheme()
-
-        # 停止托盘图标
-        if self.tray_icon:
-            self.tray_icon.stop()
-
-        # 保存数据并退出
+            if response:
+                self.save_current_scheme(silent=True)
+        try:
+            if self.tray_icon:
+                self.tray_icon.stop()
+        except Exception:
+            pass
         self.on_closing()
         self.root.quit()
         self.root.destroy()
 
-    def load_notes(self):
-        """加载程序备注数据"""
-        try:
-            if os.path.exists("program_notes.json"):
-                with open("program_notes.json", "r", encoding='utf-8') as f:
-                    self.program_notes = json.load(f)
-        except Exception as e:
-            print(f"加载程序备注时出错: {e}")
-            self.program_notes = {}
-
-    def save_notes(self):
-        """保存程序备注数据"""
-        try:
-            with open("program_notes.json", "w", encoding='utf-8') as f:
-                json.dump(self.program_notes, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"保存程序备注时出错: {e}")
-
-    def manage_notes(self):
-        """管理程序备注"""
-        notes_window = tk.Toplevel(self.root)
-        notes_window.title("管理程序备注")
-        notes_window.geometry("700x500")
-
-        # 为窗口设置图标
-        try:
-            notes_window.iconbitmap(self.icon_path)
-        except:
-            pass
-
-        # 主框架
-        main_frame = ttk.Frame(notes_window, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 标题和搜索框架
-        header_frame = ttk.Frame(main_frame)
-        header_frame.pack(fill=tk.X, pady=(0, 10))
-
-        ttk.Label(header_frame, text="程序备注管理", font=("Arial", 12, "bold")).pack(side=tk.LEFT)
-
-        # 搜索框
-        search_frame = ttk.Frame(header_frame)
-        search_frame.pack(side=tk.RIGHT)
-
-        ttk.Label(search_frame, text="搜索:").pack(side=tk.LEFT, padx=(0, 5))
-        search_var = tk.StringVar()
-        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=20)
-        search_entry.pack(side=tk.LEFT, padx=(0, 5))
-
-        def perform_search(*args):
-            search_text = search_var.get().lower()
-            for item in notes_tree.get_children():
-                program_name = notes_tree.item(item)["values"][0]
-                note_text = notes_tree.item(item)["values"][1]
-                if search_text in program_name.lower() or search_text in note_text.lower():
-                    notes_tree.item(item, tags=('match',))
-                    notes_tree.selection_set(item)
-                else:
-                    notes_tree.item(item, tags=('nomatch',))
-
-            # 配置标签样式
-            notes_tree.tag_configure('match', background='light yellow')
-            notes_tree.tag_configure('nomatch', background='white')
-
-        search_entry.bind('<KeyRelease>', perform_search)
-
-        # 列表框架
-        list_frame = ttk.Frame(main_frame)
-        list_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 备注列表
-        columns = ("程序名", "备注")
-        notes_tree = ttk.Treeview(list_frame, columns=columns, show="headings")
-
-        # 设置列标题
-        notes_tree.heading("程序名", text="程序名")
-        notes_tree.heading("备注", text="备注")
-
-        # 设置列宽
-        notes_tree.column("程序名", width=200)
-        notes_tree.column("备注", width=400)
-
-        notes_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        # 滚动条
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=notes_tree.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        notes_tree.configure(yscrollcommand=scrollbar.set)
-
-        # 填充备注列表
-        def refresh_notes_list():
-            # 清空列表
-            for item in notes_tree.get_children():
-                notes_tree.delete(item)
-
-            # 添加所有已知的程序（包括有备注和没有备注的）
-            all_programs = set(self.program_notes.keys())
-            all_programs.update(self.tracking_programs.keys())
-            all_programs.update(self.programs.keys())
-
-            for program in sorted(all_programs):
-                note = self.program_notes.get(program, "")
-                notes_tree.insert("", tk.END, values=(program, note))
-
-        refresh_notes_list()
-
-        # 按钮框架
-        button_frame = ttk.Frame(main_frame)
-        button_frame.pack(fill=tk.X, pady=(10, 0))
-
-        def add_or_edit_note():
-            """添加或编辑备注"""
-            selected_items = notes_tree.selection()
-            if selected_items:
-                # 编辑选中的程序
-                program_name = notes_tree.item(selected_items[0])["values"][0]
-            else:
-                # 添加新程序备注
-                program_name = simpledialog.askstring("添加程序", "请输入程序名称:", parent=notes_window)
-                if not program_name:
-                    return
-
-            current_note = self.program_notes.get(program_name, "")
-            new_note = simpledialog.askstring("编辑备注", f"请输入 '{program_name}' 的备注:",
-                                              parent=notes_window, initialvalue=current_note)
-
-            if new_note is not None:  # 用户可能点击取消
-                self.program_notes[program_name] = new_note
-                self.save_notes()
-                refresh_notes_list()
-                self.update_tracking_display()  # 更新主界面显示
-
-        def delete_note():
-            """删除选中程序的备注"""
-            selected_items = notes_tree.selection()
-            if not selected_items:
-                messagebox.showwarning("警告", "请先选择要删除备注的程序")
+    def on_window_close(self):
+        if self.scheme_modified:
+            response = messagebox.askyesnocancel(
+                "保存方案",
+                "当前方案已修改，是否保存？\n\n是 - 保存并退出\n否 - 不保存退出\n取消 - 返回程序",
+            )
+            if response is None:
                 return
+            if response:
+                self.save_current_scheme(silent=True)
+        self.minimize_to_tray()
 
-            program_name = notes_tree.item(selected_items[0])["values"][0]
-            if program_name in self.program_notes:
-                del self.program_notes[program_name]
-                self.save_notes()
-                refresh_notes_list()
-                self.update_tracking_display()  # 更新主界面显示
+    # -----------------------------------------------------------------------
+    # 方案与高亮
+    # -----------------------------------------------------------------------
 
-        ttk.Button(button_frame, text="添加/编辑备注", command=add_or_edit_note).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(button_frame, text="删除备注", command=delete_note).pack(side=tk.LEFT, padx=(0, 10))
+    def mark_scheme_modified(self):
+        self.scheme_modified = True
+        current = self.scheme_combo.get().replace(" *", "")
+        self.scheme_combo.set(current + " *")
 
-        # 状态标签
-        status_label = ttk.Label(main_frame, text=f"共 {len(self.program_notes)} 个程序有备注")
-        status_label.pack(pady=(10, 0))
+    def clear_scheme_modified(self):
+        self.scheme_modified = False
+        current = self.scheme_combo.get().replace(" *", "")
+        self.scheme_combo.set(current)
 
-    def hide_selected_programs(self):
-        """隐藏选中的程序"""
-        selected_items = self.program_tree.selection()
-        if not selected_items:
-            messagebox.showwarning("警告", "请先选择要隐藏的程序")
-            return
+    def highlight_program(self, program_name):
+        self.clear_highlight()
+        self.last_highlighted_program = program_name
+        self.highlight_in_treeview(self.program_tree, program_name)
+        self.highlight_in_treeview(self.tracking_tree, program_name)
+        self.highlight_timer = self.root.after(60000, self.clear_highlight)
 
-        for item in selected_items:
-            program_name = self.program_tree.item(item)["values"][0]
-            self.hidden_programs.add(program_name)
+    def highlight_in_treeview(self, treeview, program_name):
+        if treeview.exists(program_name):
+            treeview.item(program_name, tags=("highlight",))
+            treeview.see(program_name)
 
-        # 保存隐藏程序列表
-        self.save_hidden_programs()
+    def clear_highlight(self):
+        if self.highlight_timer:
+            try:
+                self.root.after_cancel(self.highlight_timer)
+            except Exception:
+                pass
+            self.highlight_timer = None
+        self.last_highlighted_program = None
+        for tree in (self.program_tree, self.tracking_tree):
+            for item in tree.get_children():
+                if "highlight" in tree.item(item, "tags"):
+                    tree.item(item, tags=())
 
-        # 更新程序列表
-        self.update_program_list()
-
-        messagebox.showinfo("成功", f"已隐藏 {len(selected_items)} 个程序")
-
-    def manage_hidden_programs(self):
-        """管理隐藏的程序"""
-        hidden_window = tk.Toplevel(self.root)
-        hidden_window.title("管理隐藏的程序")
-        hidden_window.geometry("600x400")
-
-        # 为窗口设置图标
-        try:
-            hidden_window.iconbitmap(self.icon_path)
-        except:
-            pass
-
-        # 主框架
-        main_frame = ttk.Frame(hidden_window, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 标题
-        title_label = ttk.Label(main_frame, text="已隐藏的程序", font=("Arial", 12, "bold"))
-        title_label.pack(pady=(0, 10))
-
-        # 列表框架
-        list_frame = ttk.Frame(main_frame)
-        list_frame.pack(fill=tk.BOTH, expand=True)
-
-        # 隐藏程序列表
-        hidden_listbox = tk.Listbox(list_frame, selectmode=tk.MULTIPLE)
-        hidden_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        # 滚动条
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=hidden_listbox.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        hidden_listbox.configure(yscrollcommand=scrollbar.set)
-
-        # 填充隐藏程序列表
-        for program in sorted(self.hidden_programs):
-            hidden_listbox.insert(tk.END, program)
-
-        # 按钮框架
-        button_frame = ttk.Frame(main_frame)
-        button_frame.pack(fill=tk.X, pady=(10, 0))
-
-        # 恢复选中按钮
-        def restore_selected():
-            selected_indices = hidden_listbox.curselection()
-            if not selected_indices:
-                messagebox.showwarning("警告", "请先选择要恢复显示的程序")
-                return
-
-            for i in selected_indices:
-                program_name = hidden_listbox.get(i)
-                self.hidden_programs.discard(program_name)
-                hidden_listbox.delete(i)
-
-            # 保存隐藏程序列表
-            self.save_hidden_programs()
-
-            # 更新主界面的程序列表
-            self.update_program_list()
-
-            messagebox.showinfo("成功", f"已恢复显示 {len(selected_indices)} 个程序")
-
-        # 恢复全部按钮
-        def restore_all():
-            if not self.hidden_programs:
-                messagebox.showwarning("警告", "没有已隐藏的程序")
-                return
-
-            count = len(self.hidden_programs)
-            self.hidden_programs.clear()
-            hidden_listbox.delete(0, tk.END)
-
-            # 保存隐藏程序列表
-            self.save_hidden_programs()
-
-            # 更新主界面的程序列表
-            self.update_program_list()
-
-            messagebox.showinfo("成功", f"已恢复显示全部 {count} 个程序")
-
-        ttk.Button(button_frame, text="恢复选中程序", command=restore_selected).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(button_frame, text="恢复全部程序", command=restore_all).pack(side=tk.LEFT)
-
-        # 状态标签
-        status_label = ttk.Label(main_frame, text=f"共隐藏 {len(self.hidden_programs)} 个程序")
-        status_label.pack(pady=(10, 0))
-
-    def load_hidden_programs(self):
-        """加载隐藏的程序列表"""
-        try:
-            if os.path.exists("hidden_programs.json"):
-                with open("hidden_programs.json", "r", encoding='utf-8') as f:
-                    self.hidden_programs = set(json.load(f))
-        except Exception as e:
-            print(f"加载隐藏程序列表时出错: {e}")
-
-    def save_hidden_programs(self):
-        """保存隐藏的程序列表"""
-        try:
-            with open("hidden_programs.json", "w", encoding='utf-8') as f:
-                json.dump(list(self.hidden_programs), f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"保存隐藏程序列表时出错: {e}")
-
-    def start_tracking_automatically(self):
-        """程序启动时自动开始监控"""
-        if self.tracking_programs:
-            self.is_tracking = True
-            self.track_button.config(text="停止监控")
-            self.status_var.set("监控中...")
-
-            # 启动监控线程
-            self.tracking_thread = threading.Thread(target=self.track_programs, daemon=True)
-            self.tracking_thread.start()
+    def on_treeview_click(self, event, treeview):
+        iid = treeview.identify_row(event.y)
+        if iid:
+            self.highlight_program(iid)
 
     def on_scheme_selected(self, event):
-        """当选择方案时的处理"""
-        scheme_name = self.scheme_combo.get().replace(' *', '')  # 移除可能的星号
-        if scheme_name in self.schemes:
-            # 保存当前方案的状态
-            if self.current_scheme in self.schemes:
-                self.save_current_scheme_data()
-
-            self.current_scheme = scheme_name
-            self.apply_current_scheme()
-            # 保存当前选择的方案
-            self.save_schemes_to_file()
-            # 清除修改标记
-            self.clear_scheme_modified()
+        scheme_name = self.scheme_combo.get().replace(" *", "")
+        if scheme_name not in self.schemes:
+            return
+        if self.current_scheme in self.schemes:
+            self.save_current_scheme_data()
+        self.current_scheme = scheme_name
+        self.apply_current_scheme()
+        self.save_schemes_to_file()
+        self.clear_scheme_modified()
 
     def save_current_scheme_data(self):
-        """保存当前方案的数据到schemes中"""
         if self.current_scheme in self.schemes:
-            scheme_data = {}
-            for program, data in self.tracking_programs.items():
-                scheme_data[program] = {
-                    "type": data["type"]
+            with self.tracking_lock:
+                self.schemes[self.current_scheme] = {
+                    program: {"type": data["type"]}
+                    for program, data in self.tracking_programs.items()
                 }
-            self.schemes[self.current_scheme] = scheme_data
 
     def apply_current_scheme(self):
-        """应用当前方案"""
-        if self.current_scheme in self.schemes:
-            scheme_data = self.schemes[self.current_scheme]
+        if self.current_scheme not in self.schemes:
+            return
+        scheme_data = self.schemes[self.current_scheme]
+        with self.tracking_lock:
+            self.tracking_programs.clear()
+            for program, data in scheme_data.items():
+                g = self.programs.get(program, {
+                    "total_time": 0, "foreground_time": 0, "background_time": 0, "daily_data": {}
+                })
+                self.tracking_programs[program] = {
+                    "type": data.get("type", "background"),
+                    "total_time": g.get("total_time", 0),
+                    "foreground_time": g.get("foreground_time", 0),
+                    "background_time": g.get("background_time", 0),
+                    "daily_data": g.get("daily_data", {}),
+                    "is_running": False,
+                }
+        self.update_tracking_display()
+        self.update_program_list()
 
-            # 使用锁保护数据访问
+    def create_new_scheme(self):
+        name = simpledialog.askstring("新增方案", "请输入新方案名称:", parent=self.root)
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if name in self.schemes:
+            messagebox.showwarning("警告", f"方案 '{name}' 已存在")
+            return
+        self.schemes[name] = {}
+        self.current_scheme = name
+        self.scheme_combo["values"] = list(self.schemes.keys())
+        self.scheme_combo.set(name)
+        with self.tracking_lock:
+            self.tracking_programs.clear()
+        self.update_tracking_display()
+        self.update_program_list()
+        self.save_schemes_to_file()
+        self.clear_scheme_modified()
+        messagebox.showinfo("成功", f"已创建新方案 '{name}'，请添加程序到该方案")
+
+    def save_current_scheme(self, silent=False):
+        if not self.current_scheme:
+            messagebox.showwarning("警告", "没有选中的方案")
+            return
+        self.save_current_scheme_data()
+        self.save_schemes_to_file()
+        self.clear_scheme_modified()
+        if not silent:
+            messagebox.showinfo("成功", f"方案 '{self.current_scheme}' 已保存")
+
+    def delete_scheme(self):
+        scheme_name = self.scheme_combo.get().replace(" *", "")
+        if not scheme_name or scheme_name not in self.schemes:
+            messagebox.showwarning("警告", "请选择要删除的方案")
+            return
+        if not messagebox.askyesno("确认", f"确定要删除方案 '{scheme_name}' 吗？（不会删除已记录的时间数据）"):
+            return
+        del self.schemes[scheme_name]
+        self.scheme_combo["values"] = list(self.schemes.keys())
+        if self.schemes:
+            new_scheme = next(iter(self.schemes))
+            self.scheme_combo.set(new_scheme)
+            self.current_scheme = new_scheme
+            self.apply_current_scheme()
+        else:
+            self.schemes["default"] = {}
+            self.scheme_combo["values"] = ["default"]
+            self.scheme_combo.set("default")
+            self.current_scheme = "default"
             with self.tracking_lock:
-                # 清空当前监控列表
                 self.tracking_programs.clear()
-
-                # 应用方案中的程序设置，但时间数据从全局数据中获取
-                for program, data in scheme_data.items():
-                    # 从全局数据中获取时间数据，如果不存在则初始化为0
-                    global_data = self.programs.get(program, {
-                        "total_time": 0,
-                        "foreground_time": 0,
-                        "background_time": 0,
-                        "daily_data": {}
-                    })
-
-                    self.tracking_programs[program] = {
-                        "type": data.get("type", "background"),
-                        "total_time": global_data.get("total_time", 0),
-                        "foreground_time": global_data.get("foreground_time", 0),
-                        "background_time": global_data.get("background_time", 0),
-                        "last_start": None,
-                        "is_running": False,
-                        "is_foreground": False,
-                        "daily_data": global_data.get("daily_data", {})
-                    }
-
             self.update_tracking_display()
             self.update_program_list()
+        self.save_schemes_to_file()
+        self.clear_scheme_modified()
 
-    def update_program_list(self):
-        """更新当前运行的程序列表，按照内存占用排序"""
-        # 清空Treeview
+    # -----------------------------------------------------------------------
+    # 程序列表与监控增删
+    # -----------------------------------------------------------------------
+
+    def update_program_list(self, force=False):
+        if force or not self.process_snapshot:
+            snapshots = get_running_processes()
+            self.process_snapshot = snapshots
+        else:
+            snapshots = self.process_snapshot
+        self.last_list_refresh = time.monotonic()
+
+        selected = set(self.program_tree.selection())
         for item in self.program_tree.get_children():
             self.program_tree.delete(item)
 
-        processes = []
+        with self.tracking_lock:
+            tracked = set(self.tracking_programs.keys())
+        hidden = self.hidden_programs
 
-        # 收集进程信息，包括名称和内存占用
-        for proc in psutil.process_iter(['pid', 'name', 'memory_info']):
-            try:
-                process_name = proc.info['name']
-                # 计算内存占用（MB）
-                memory_usage = proc.info['memory_info'].rss / (1024 * 1024)  # 转换为MB
-                processes.append((process_name, memory_usage))
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+        rows = [(name, mem) for name, mem in snapshots.items()
+                if name and name not in tracked and name not in hidden]
+        rows.sort(key=lambda x: x[1], reverse=True)
+        for name, mem in rows:
+            self.program_tree.insert("", tk.END, iid=name, values=(name, f"{mem:.1f} MB"))
+            if name in selected and self.program_tree.exists(name):
+                self.program_tree.selection_add(name)
 
-        # 按进程名分组，合并相同进程名的内存占用
-        process_dict = {}
-        for process_name, memory_usage in processes:
-            if process_name in process_dict:
-                process_dict[process_name] += memory_usage
-            else:
-                process_dict[process_name] = memory_usage
-
-        # 按照内存占用从高到低排序
-        sorted_processes = sorted(process_dict.items(), key=lambda x: x[1], reverse=True)
-
-        # 添加数据到Treeview
-        for process_name, memory_usage in sorted_processes:
-            # 只显示不在监控列表中和没有被隐藏的程序
-            if process_name not in self.tracking_programs and process_name not in self.hidden_programs:
-                self.program_tree.insert("", tk.END, values=(process_name, f"{memory_usage:.1f} MB"))
-
-        total_memory = sum(memory for _, memory in sorted_processes)
-        self.status_var.set(
-            f"找到 {len(sorted_processes)} 个运行中的程序，已隐藏 {len(self.hidden_programs)} 个程序，总内存占用: {total_memory:.1f} MB")
+        total_mem = sum(snapshots.values())
+        if self.is_tracking:
+            self.set_status(f"监控中 · {len(tracked)} 个程序 · 运行 {len(snapshots)} 个进程 · 总内存 {total_mem:.0f} MB")
+        else:
+            self.set_status(f"监控已暂停 · 运行 {len(snapshots)} 个进程 · 总内存 {total_mem:.0f} MB")
 
     def add_to_tracking(self):
-        """添加选中的程序到监控列表"""
-        selected_items = self.program_tree.selection()
-        if not selected_items:
+        selected = list(self.program_tree.selection())
+        if not selected:
             messagebox.showwarning("警告", "请先选择要监控的程序")
             return
+        existing = set(selected) & set(self.tracking_programs.keys())
+        selected = [p for p in selected if p not in existing]
+        if not selected:
+            messagebox.showinfo("提示", "选中的程序已在监控列表中")
+            return
+        # 多选时只问一次监控类型，统一应用；单选沿用原来的选择对话框
+        if len(selected) == 1:
+            t = self.ask_tracking_type(selected[0])
+            if t is None:
+                return
+            types = {selected[0]: t}
+        else:
+            t = self.ask_tracking_type(f"已选中的 {len(selected)} 个程序", batch=True)
+            if t is None:
+                return
+            types = {p: t for p in selected}
 
-        for item in selected_items:
-            program_name = self.program_tree.item(item)["values"][0]
-
-            # 检查是否已经添加
-            if program_name not in self.tracking_programs:
-                # 弹出对话框选择监控类型
-                self.ask_tracking_type(program_name)
-
-        # 更新程序列表，移除已添加的程序
+        with self.tracking_lock:
+            for program, track_type in types.items():
+                g = self.programs.get(program, {
+                    "total_time": 0, "foreground_time": 0, "background_time": 0, "daily_data": {}
+                })
+                self.tracking_programs[program] = {
+                    "type": track_type,
+                    "total_time": g.get("total_time", 0),
+                    "foreground_time": g.get("foreground_time", 0),
+                    "background_time": g.get("background_time", 0),
+                    "daily_data": g.get("daily_data", {}),
+                    "is_running": False,
+                }
+        self.update_tracking_display()
         self.update_program_list()
-        # 标记方案已修改
         self.mark_scheme_modified()
+        self.set_status(f"已添加 {len(types)} 个程序到监控")
 
-    def ask_tracking_type(self, program_name):
-        """询问用户监控类型（前台/后台）"""
+    def ask_tracking_type(self, program_name, batch=False):
         dialog = tk.Toplevel(self.root)
         dialog.title("选择监控类型")
-        dialog.geometry("300x150")
+        dialog.geometry("340x160")
         dialog.transient(self.root)
         dialog.grab_set()
+        if self.icon_path:
+            try:
+                dialog.iconbitmap(self.icon_path)
+            except Exception:
+                pass
 
-        # 为对话框设置图标
-        try:
-            dialog.iconbitmap(self.icon_path)
-        except:
-            pass
+        label = f"为 {program_name} 选择监控类型:" if not batch else f"为 {program_name} 统一选择监控类型:"
+        ttk.Label(dialog, text=label, font=(FONT_FAMILY, 9)).pack(pady=10)
+        tracking_type = tk.StringVar(value="foreground")
+        ttk.Radiobutton(dialog, text="前台监控（仅统计成为活动窗口的时间）",
+                        variable=tracking_type, value="foreground").pack(anchor=tk.W, padx=18)
+        ttk.Radiobutton(dialog, text="后台监控（只要进程在运行就计入）",
+                        variable=tracking_type, value="background").pack(anchor=tk.W, padx=18)
 
-        ttk.Label(dialog, text=f"选择 {program_name} 的监控类型:").pack(pady=10)
-
-        tracking_type = tk.StringVar(value="background")
-
-        ttk.Radiobutton(dialog, text="后台监控（从运行到结束）", variable=tracking_type, value="background").pack(
-            anchor=tk.W, padx=20)
-        ttk.Radiobutton(dialog, text="前台监控（仅焦点时间）", variable=tracking_type, value="foreground").pack(
-            anchor=tk.W, padx=20)
+        result = {"value": None}
 
         def confirm():
-            # 从全局数据中获取时间数据，如果不存在则初始化为0
-            global_data = self.programs.get(program_name, {
-                "total_time": 0,
-                "foreground_time": 0,
-                "background_time": 0,
-                "daily_data": {}
-            })
-
-            # 使用锁保护数据访问
-            with self.tracking_lock:
-                self.tracking_programs[program_name] = {
-                    "type": tracking_type.get(),
-                    "total_time": global_data.get("total_time", 0),
-                    "foreground_time": global_data.get("foreground_time", 0),
-                    "background_time": global_data.get("background_time", 0),
-                    "last_start": None,
-                    "is_running": False,
-                    "is_foreground": False,
-                    "daily_data": global_data.get("daily_data", {})
-                }
-
-            self.update_tracking_display()
-            # 标记方案已修改
-            self.mark_scheme_modified()
+            result["value"] = tracking_type.get()
             dialog.destroy()
 
         ttk.Button(dialog, text="确定", command=confirm).pack(pady=10)
+        self.root.wait_window(dialog)
+        return result["value"]
 
     def remove_from_tracking(self):
-        """从监控列表中删除选中的程序"""
-        selected_item = self.tracking_tree.selection()
-        if not selected_item:
+        selected = list(self.tracking_tree.selection())
+        if not selected:
             messagebox.showwarning("警告", "请先选择要删除的程序")
             return
-
-        # 使用锁保护数据访问
         with self.tracking_lock:
-            for item in selected_item:
-                program_name = self.tracking_tree.item(item)["values"][0]
-                # 注意：由于备注显示，程序名可能包含备注，需要提取原始程序名
-                if " (" in program_name:
-                    # 提取原始程序名（去掉备注部分）
-                    program_name = program_name.split(" (")[0]
-
-                if program_name in self.tracking_programs:
-                    del self.tracking_programs[program_name]
-
+            for program in selected:
+                self.tracking_programs.pop(program, None)
         self.update_tracking_display()
-        self.update_program_list()  # 更新程序列表，将删除的程序重新显示
-        # 标记方案已修改
+        self.update_program_list()
         self.mark_scheme_modified()
+        self.set_status(f"已移出 {len(selected)} 个程序")
+
+    def _tracking_values(self, program, data):
+        note = self.program_notes.get(program, "")
+        display_name = f"{program} ({note})" if note else program
+        return (
+            display_name,
+            "后台" if data["type"] == "background" else "前台",
+            format_time(data["total_time"]),
+            format_time(data["foreground_time"]),
+            format_time(data["background_time"]),
+        )
 
     def update_tracking_display(self):
-        """更新监控程序的显示"""
-        # 清空Treeview
-        for item in self.tracking_tree.get_children():
-            self.tracking_tree.delete(item)
+        """增量刷新：只更新时间变化的单元格，不重建整棵树，消除闪烁与选中态丢失"""
+        with self.tracking_lock:
+            items = [(p, dict(d)) for p, d in self.tracking_programs.items()]
+        existing = set(self.tracking_tree.get_children())
+        wanted = set()
+        for program, data in items:
+            wanted.add(program)
+            values = self._tracking_values(program, data)
+            if program in existing:
+                if self.tracking_tree.item(program, "values") != values:
+                    self.tracking_tree.item(program, values=values)
+            else:
+                self.tracking_tree.insert("", tk.END, iid=program, values=values)
+        for iid in existing - wanted:
+            self.tracking_tree.delete(iid)
+        self.tracking_row_ids = {p: p for p, _ in items}
+        if self.last_highlighted_program:
+            self.highlight_in_treeview(self.tracking_tree, self.last_highlighted_program)
 
-        # 添加数据
-        for program, data in self.tracking_programs.items():
-            tracking_type = "后台" if data["type"] == "background" else "前台"
-            total_time = self.format_time(data["total_time"])
-            foreground_time = self.format_time(data["foreground_time"])
-            background_time = self.format_time(data["background_time"])
+    # -----------------------------------------------------------------------
+    # 监控引擎
+    # -----------------------------------------------------------------------
 
-            # 获取程序备注
-            note = self.program_notes.get(program, "")
-
-            # 如果有备注，在程序名后面显示备注
-            display_name = f"{program} ({note})" if note else program
-
-            self.tracking_tree.insert("", tk.END, values=(
-                display_name, tracking_type, total_time, foreground_time, background_time
-            ))
-
-    def format_time(self, seconds):
-        """将秒数格式化为时:分:秒"""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        seconds = int(seconds % 60)
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    def start_tracking_automatically(self):
+        if self.tracking_programs:
+            self.is_tracking = True
+            self.track_button.config(text="暂停监控")
+            self.tracking_thread = threading.Thread(target=self.track_programs, daemon=True)
+            self.tracking_thread.start()
 
     def toggle_tracking(self):
-        """开始或停止监控"""
         if not self.is_tracking:
             if not self.tracking_programs:
                 messagebox.showwarning("警告", "请先添加要监控的程序")
                 return
-
             self.is_tracking = True
-            self.track_button.config(text="停止监控")
-            self.status_var.set("监控中...")
-
-            # 启动监控线程
+            self.track_button.config(text="暂停监控")
             self.tracking_thread = threading.Thread(target=self.track_programs, daemon=True)
             self.tracking_thread.start()
         else:
             self.is_tracking = False
             self.track_button.config(text="开始监控")
-            self.status_var.set("监控已停止")
+            self.set_status("监控已暂停")
+
+    @staticmethod
+    def _split_by_date(prev_dt, now_dt, delta):
+        """把一段采样时间按自然日拆分，保证跨午夜不串日"""
+        if prev_dt.date() == now_dt.date():
+            return [(prev_dt.strftime("%Y-%m-%d"), delta)]
+        midnight = (prev_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        first = max(0.0, (midnight - prev_dt).total_seconds())
+        second = max(0.0, delta - first)
+        out = []
+        if first > 0:
+            out.append((prev_dt.strftime("%Y-%m-%d"), first))
+        if second > 0:
+            out.append((now_dt.strftime("%Y-%m-%d"), second))
+        return out
+
+    @staticmethod
+    def _accumulate(target, date_slots, total_delta, fg_delta, bg_delta):
+        target["total_time"] += total_delta
+        target["foreground_time"] += fg_delta
+        target["background_time"] += bg_delta
+        daily = target.setdefault("daily_data", {})
+        for date_str, sec in date_slots:
+            ratio = sec / total_delta if total_delta > 0 else 0
+            d = daily.setdefault(date_str, {
+                "total_time": 0, "foreground_time": 0, "background_time": 0
+            })
+            d["total_time"] += sec
+            d["foreground_time"] += fg_delta * ratio
+            d["background_time"] += bg_delta * ratio
 
     def track_programs(self):
-        """监控程序的运行状态"""
-        # 初始化每个程序的运行状态
-        with self.tracking_lock:
-            for program, data in self.tracking_programs.items():
-                data["is_running"] = False
-                data["last_start"] = None
-
+        self.last_tick_mono = time.monotonic()
+        self.last_tick_dt = datetime.now()
         while self.is_tracking:
-            # 获取当前活动窗口的进程名（仅Windows）
-            active_program = None
-            try:
-                import win32gui
-                import win32process
+            tick_start = time.monotonic()
+            now_dt = datetime.now()
+            delta = tick_start - self.last_tick_mono
+            if delta <= 0:
+                delta = 1.0
+            elif delta > MAX_TICK_DELTA:
+                log_message(f"检测到 {delta:.1f} 秒的长间隔（可能休眠），本轮仅计 1 秒")
+                delta = 1.0
 
-                hwnd = win32gui.GetForegroundWindow()
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                active_proc = psutil.Process(pid)
-                active_program = active_proc.name()
-            except:
-                # 如果无法获取活动窗口，则跳过前台时间统计
-                pass
+            active_program = get_foreground_process_name()
+            snapshots = get_running_processes()
+            self.process_snapshot = snapshots
+            date_slots = self._split_by_date(self.last_tick_dt, now_dt, delta)
 
-            # 检查每个被监控的程序
-            current_processes = {}
-            for proc in psutil.process_iter(['pid', 'name']):
-                try:
-                    current_processes[proc.info['name']] = True
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-
-            # 获取当前日期
-            current_date = datetime.now().strftime("%Y-%m-%d")
-
-            # 使用锁保护数据访问
             with self.tracking_lock:
                 for program, data in self.tracking_programs.items():
-                    is_running = program in current_processes
-                    is_foreground = program == active_program
+                    is_running = program in snapshots
+                    data["is_running"] = is_running
+                    if not is_running:
+                        continue
+                    is_fg = (program == active_program)
+                    fg_delta = delta if (data["type"] == "foreground" and is_fg) else 0.0
+                    bg_delta = delta if data["type"] == "background" else 0.0
 
-                    # 如果程序正在运行
-                    if is_running:
-                        # 如果之前没有运行，记录开始时间
-                        if not data["is_running"]:
-                            data["last_start"] = time.time()
-                            data["is_running"] = True
+                    self._accumulate(data, date_slots, delta, fg_delta, bg_delta)
+                    g = self.programs.setdefault(program, {
+                        "total_time": 0, "foreground_time": 0, "background_time": 0, "daily_data": {}
+                    })
+                    self._accumulate(g, date_slots, delta, fg_delta, bg_delta)
 
-                        # 计算时间增量
-                        if data["last_start"]:
-                            time_delta = time.time() - data["last_start"]
-                            data["total_time"] += time_delta
+            self.ui_call(self.update_tracking_display)
+            if self.auto_refresh and tick_start - self.last_list_refresh >= LIST_REFRESH_INTERVAL:
+                self.ui_call(self.update_program_list)
+            if tick_start - self.last_save_time >= SAVE_INTERVAL:
+                with self.tracking_lock:
+                    self.save_data()
+                self.last_save_time = tick_start
 
-                            # 更新全局数据
-                            if program not in self.programs:
-                                self.programs[program] = {
-                                    "total_time": 0,
-                                    "foreground_time": 0,
-                                    "background_time": 0,
-                                    "daily_data": {}
-                                }
-
-                            self.programs[program]["total_time"] += time_delta
-
-                            # 更新每日数据
-                            if current_date not in data["daily_data"]:
-                                data["daily_data"][current_date] = {
-                                    "total_time": 0,
-                                    "foreground_time": 0,
-                                    "background_time": 0
-                                }
-
-                            if current_date not in self.programs[program]["daily_data"]:
-                                self.programs[program]["daily_data"][current_date] = {
-                                    "total_time": 0,
-                                    "foreground_time": 0,
-                                    "background_time": 0
-                                }
-
-                            data["daily_data"][current_date]["total_time"] += time_delta
-                            self.programs[program]["daily_data"][current_date]["total_time"] += time_delta
-
-                            # 根据程序类型和状态分配时间
-                            if data["type"] == "background":
-                                data["background_time"] += time_delta
-                                data["daily_data"][current_date]["background_time"] += time_delta
-                                self.programs[program]["background_time"] += time_delta
-                                self.programs[program]["daily_data"][current_date]["background_time"] += time_delta
-                            else:  # foreground
-                                if is_foreground:
-                                    data["foreground_time"] += time_delta
-                                    data["daily_data"][current_date]["foreground_time"] += time_delta
-                                    self.programs[program]["foreground_time"] += time_delta
-                                    self.programs[program]["daily_data"][current_date]["foreground_time"] += time_delta
-                                else:
-                                    # 前台程序但不在前台，不记录时间
-                                    pass
-
-                            data["last_start"] = time.time()
-
-                    # 如果程序不再运行
-                    else:
-                        if data["is_running"]:
-                            data["is_running"] = False
-                            data["last_start"] = None
-
-            # 定期保存数据（每30秒）
-            current_time = time.time()
-            if current_time - self.last_save_time > 30:
-                self.save_data()
-                self.last_save_time = current_time
-
-            # 更新显示
-            self.root.after(0, self.update_tracking_display)
-
-            # 每1秒检查一次
-            time.sleep(1)
+            self.last_tick_mono = tick_start
+            self.last_tick_dt = now_dt
+            time.sleep(max(0.05, 1.0 - (time.monotonic() - tick_start)))
 
     def clear_data(self):
-        """清除所有监控数据"""
-        if messagebox.askyesno("确认", "确定要清除所有监控数据吗？"):
-            # 使用锁保护数据访问
-            with self.tracking_lock:
-                for program in self.tracking_programs:
-                    self.tracking_programs[program].update({
-                        "total_time": 0,
-                        "foreground_time": 0,
-                        "background_time": 0,
-                        "daily_data": {}
-                    })
-
-                # 同时清除全局数据
-                self.programs.clear()
-
-            self.update_tracking_display()
-
-    def create_new_scheme(self):
-        """创建新方案"""
-        scheme_name = simpledialog.askstring("新增方案", "请输入新方案名称:", parent=self.root)
-        if not scheme_name:
+        if not messagebox.askyesno("确认", "确定要清除所有监控数据吗？\n（建议先使用「备份数据」保存一份）"):
             return
-
-        if scheme_name in self.schemes:
-            messagebox.showwarning("警告", f"方案 '{scheme_name}' 已存在")
-            return
-
-        # 创建空方案
-        self.schemes[scheme_name] = {}
-        self.current_scheme = scheme_name
-
-        # 更新方案下拉框
-        self.scheme_combo['values'] = list(self.schemes.keys())
-        self.scheme_combo.set(scheme_name)
-
-        # 清空当前监控列表
         with self.tracking_lock:
-            self.tracking_programs.clear()
-
+            self.programs.clear()
+            for data in self.tracking_programs.values():
+                data.update({
+                    "total_time": 0, "foreground_time": 0, "background_time": 0, "daily_data": {}
+                })
+        self.save_data()
         self.update_tracking_display()
-        self.update_program_list()
+        self.set_status("已清除全部时间记录")
 
-        # 保存方案到文件
-        self.save_schemes_to_file()
-
-        # 清除修改标记
-        self.clear_scheme_modified()
-
-        messagebox.showinfo("成功", f"已创建新方案 '{scheme_name}'，请添加程序到该方案")
-
-    def save_current_scheme(self):
-        """保存当前方案"""
-        if not self.current_scheme:
-            messagebox.showwarning("警告", "没有选中的方案")
-            return
-
-        # 获取当前监控的程序和设置（只保存程序名和类型，不保存时间数据）
-        scheme_data = {}
-        with self.tracking_lock:
-            for program, data in self.tracking_programs.items():
-                scheme_data[program] = {
-                    "type": data["type"]
-                }
-
-        self.schemes[self.current_scheme] = scheme_data
-
-        # 保存方案到文件
-        self.save_schemes_to_file()
-
-        # 清除修改标记
-        self.clear_scheme_modified()
-
-        messagebox.showinfo("成功", f"方案 '{self.current_scheme}' 已保存")
-
-    def delete_scheme(self):
-        """删除当前选中的方案"""
-        scheme_name = self.scheme_combo.get().replace(' *', '')  # 移除可能的星号
-        if not scheme_name or scheme_name not in self.schemes:
-            messagebox.showwarning("警告", "请选择要删除的方案")
-            return
-
-        if messagebox.askyesno("确认", f"确定要删除方案 '{scheme_name}' 吗？"):
-            del self.schemes[scheme_name]
-
-            # 更新方案下拉框
-            self.scheme_combo['values'] = list(self.schemes.keys())
-            if self.schemes:
-                new_scheme = list(self.schemes.keys())[0]
-                self.scheme_combo.set(new_scheme)
-                self.current_scheme = new_scheme
-                self.apply_current_scheme()
-            else:
-                self.scheme_combo.set("")
-                self.current_scheme = "default"
-                with self.tracking_lock:
-                    self.tracking_programs.clear()
-                self.update_tracking_display()
-                self.update_program_list()
-
-            # 保存方案到文件
-            self.save_schemes_to_file()
-
-            # 清除修改标记
-            self.clear_scheme_modified()
-
-    def load_schemes(self):
-        """加载保存的方案"""
+    def set_status(self, text):
         try:
-            if os.path.exists("tracking_schemes.json"):
-                with open("tracking_schemes.json", "r", encoding='utf-8') as f:
-                    schemes_data = json.load(f)
-                    self.schemes = schemes_data.get("schemes", {})
-                    self.current_scheme = schemes_data.get("current_scheme", "default")
-
-                    # 确保方案下拉框有正确的值
-                    if hasattr(self, 'scheme_combo'):
-                        self.scheme_combo['values'] = list(self.schemes.keys())
-                        if self.current_scheme in self.schemes:
-                            self.scheme_combo.set(self.current_scheme)
-                        elif self.schemes:
-                            first_scheme = list(self.schemes.keys())[0]
-                            self.scheme_combo.set(first_scheme)
-                            self.current_scheme = first_scheme
-        except Exception as e:
-            print(f"加载方案时出错: {e}")
-
-    def save_schemes_to_file(self):
-        """保存方案到文件"""
-        try:
-            schemes_data = {
-                "schemes": self.schemes,
-                "current_scheme": self.current_scheme
-            }
-            with open("tracking_schemes.json", "w", encoding='utf-8') as f:
-                json.dump(schemes_data, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"保存方案时出错: {e}")
-
-    def load_data(self):
-        """加载之前保存的数据"""
-        try:
-            if os.path.exists("program_times.json"):
-                with open("program_times.json", "r", encoding='utf-8') as f:
-                    data = json.load(f)
-
-                # 加载全局程序时间数据
-                for program, program_data in data.items():
-                    self.programs[program] = {
-                        "total_time": program_data.get("total_time", 0),
-                        "foreground_time": program_data.get("foreground_time", 0),
-                        "background_time": program_data.get("background_time", 0),
-                        "daily_data": program_data.get("daily_data", {})
-                    }
-
-        except Exception as e:
-            print(f"加载数据时出错: {e}")
-
-    def save_data(self):
-        """保存监控数据到文件"""
-        try:
-            # 准备保存的数据（全局程序时间数据）
-            with open("program_times.json", "w", encoding='utf-8') as f:
-                json.dump(self.programs, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"保存数据时出错: {e}")
-
-    def show_statistics(self):
-        """显示统计窗口"""
-        stats_window = tk.Toplevel(self.root)
-        stats_window.title("喵踪时录 - 版权所有 © 爱吃蟹黄先生")
-        stats_window.geometry("800x600")
-
-        # 为统计窗口设置图标
-        try:
-            stats_window.iconbitmap(self.icon_path)
-        except:
+            self.status_var.set(text)
+        except Exception:
             pass
 
-        # 创建统计界面
-        self.create_statistics_widgets(stats_window)
+    # -----------------------------------------------------------------------
+    # 隐藏程序 / 备注
+    # -----------------------------------------------------------------------
+
+    def hide_selected_programs(self):
+        selected = list(self.program_tree.selection())
+        if not selected:
+            messagebox.showwarning("警告", "请先选择要隐藏的程序")
+            return
+        self.hidden_programs.update(selected)
+        self.save_hidden_programs()
+        self.update_program_list()
+        messagebox.showinfo("成功", f"已隐藏 {len(selected)} 个程序")
+
+    def manage_hidden_programs(self):
+        win = tk.Toplevel(self.root)
+        win.title("管理隐藏的程序")
+        win.geometry("620x440")
+        win.transient(self.root)
+        if self.icon_path:
+            try:
+                win.iconbitmap(self.icon_path)
+            except Exception:
+                pass
+        main = ttk.Frame(win, padding=10)
+        main.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(main, text="已隐藏的程序", font=(FONT_FAMILY, 12, "bold")).pack(pady=(0, 8))
+        list_frame = ttk.Frame(main)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        listbox = tk.Listbox(list_frame, selectmode=tk.MULTIPLE, font=(FONT_FAMILY, 9))
+        listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=listbox.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        listbox.configure(yscrollcommand=sb.set)
+        for program in sorted(self.hidden_programs):
+            listbox.insert(tk.END, program)
+
+        def refresh():
+            listbox.delete(0, tk.END)
+            for program in sorted(self.hidden_programs):
+                listbox.insert(tk.END, program)
+            status_label.config(text=f"共隐藏 {len(self.hidden_programs)} 个程序")
+            self.update_program_list()
+
+        def restore_selected():
+            indices = listbox.curselection()
+            if not indices:
+                messagebox.showwarning("警告", "请先选择要恢复显示的程序", parent=win)
+                return
+            names = [listbox.get(i) for i in indices]
+            self.hidden_programs.difference_update(names)
+            refresh()
+            messagebox.showinfo("成功", f"已恢复显示 {len(names)} 个程序", parent=win)
+
+        def restore_all():
+            count = len(self.hidden_programs)
+            if not count:
+                messagebox.showwarning("警告", "没有已隐藏的程序", parent=win)
+                return
+            self.hidden_programs.clear()
+            refresh()
+            messagebox.showinfo("成功", f"已恢复显示全部 {count} 个程序", parent=win)
+
+        btn = ttk.Frame(main)
+        btn.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(btn, text="恢复选中程序", command=restore_selected).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(btn, text="恢复全部程序", command=restore_all).pack(side=tk.LEFT)
+        status_label = ttk.Label(main, text=f"共隐藏 {len(self.hidden_programs)} 个程序")
+        status_label.pack(pady=(8, 0))
+
+    def manage_notes(self):
+        win = tk.Toplevel(self.root)
+        win.title("管理程序备注")
+        win.geometry("720x500")
+        win.transient(self.root)
+        if self.icon_path:
+            try:
+                win.iconbitmap(self.icon_path)
+            except Exception:
+                pass
+        main = ttk.Frame(win, padding=10)
+        main.pack(fill=tk.BOTH, expand=True)
+        header = ttk.Frame(main)
+        header.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(header, text="程序备注管理", font=(FONT_FAMILY, 12, "bold")).pack(side=tk.LEFT)
+        search_frame = ttk.Frame(header)
+        search_frame.pack(side=tk.RIGHT)
+        ttk.Label(search_frame, text="搜索:").pack(side=tk.LEFT, padx=(0, 5))
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=22)
+        search_entry.pack(side=tk.LEFT)
+
+        columns = ("程序名", "备注")
+        tree = ttk.Treeview(main, columns=columns, show="headings")
+        tree.heading("程序名", text="程序名")
+        tree.heading("备注", text="备注")
+        tree.column("程序名", width=230)
+        tree.column("备注", width=400)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(main, orient=tk.VERTICAL, command=tree.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.configure(yscrollcommand=sb.set)
+        tree.tag_configure("match", background="#FFF6C8")
+        tree.tag_configure("nomatch", foreground="#AAAAAA")
+
+        def all_program_names():
+            names = set(self.program_notes.keys())
+            names.update(self.tracking_programs.keys())
+            names.update(self.programs.keys())
+            return sorted(names)
+
+        def refresh():
+            for item in tree.get_children():
+                tree.delete(item)
+            for program in all_program_names():
+                tree.insert("", tk.END, iid=program, values=(program, self.program_notes.get(program, "")))
+            status_label.config(text=f"共 {len(self.program_notes)} 个程序有备注")
+
+        def perform_search(*args):
+            key = search_var.get().strip().lower()
+            for item in tree.get_children():
+                vals = tree.item(item, "values")
+                hit = (not key) or key in vals[0].lower() or key in vals[1].lower()
+                tree.item(item, tags=("match",) if (key and hit) else (() if not key else ("nomatch",)))
+                if key and hit:
+                    tree.see(item)
+
+        search_var.trace_add("write", perform_search)
+        refresh()
+
+        def add_or_edit():
+            selected = tree.selection()
+            program = selected[0] if selected else simpledialog.askstring("添加程序", "请输入程序名称:", parent=win)
+            if not program:
+                return
+            new_note = simpledialog.askstring(
+                "编辑备注", f"请输入 '{program}' 的备注（留空则清除）:",
+                parent=win, initialvalue=self.program_notes.get(program, "")
+            )
+            if new_note is None:
+                return
+            if new_note.strip():
+                self.program_notes[program] = new_note.strip()
+            else:
+                self.program_notes.pop(program, None)
+            self.save_notes()
+            refresh()
+            self.update_tracking_display()
+
+        def delete_note():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("警告", "请先选择要删除备注的程序", parent=win)
+                return
+            for program in selected:
+                self.program_notes.pop(program, None)
+            self.save_notes()
+            refresh()
+            self.update_tracking_display()
+
+        btn = ttk.Frame(main)
+        btn.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(btn, text="添加/编辑备注", command=add_or_edit).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(btn, text="删除备注", command=delete_note).pack(side=tk.LEFT)
+        status_label = ttk.Label(main, text=f"共 {len(self.program_notes)} 个程序有备注")
+        status_label.pack(pady=(8, 0))
+
+    # -----------------------------------------------------------------------
+    # 统计报表
+    # -----------------------------------------------------------------------
+
+    def show_statistics(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} v{APP_VERSION} - 统计报表")
+        win.geometry("880x620")
+        win.minsize(720, 480)
+        if self.icon_path:
+            try:
+                win.iconbitmap(self.icon_path)
+            except Exception:
+                pass
+        self.create_statistics_widgets(win)
 
     def create_statistics_widgets(self, parent):
-        """创建统计界面组件"""
-        # 时间范围选择框架
-        range_frame = ttk.LabelFrame(parent, text="统计时间范围", padding="10")
-        range_frame.pack(fill=tk.X, padx=10, pady=10)
-
-        # 时间范围选项
+        range_frame = ttk.LabelFrame(parent, text="统计时间范围", padding=10)
+        range_frame.pack(fill=tk.X, padx=10, pady=(10, 4))
         range_var = tk.StringVar(value="day")
+        for idx, (text, val) in enumerate([("今日", "day"), ("本周", "week"), ("本月", "month"), ("全部", "all"), ("自定义", "custom")]):
+            ttk.Radiobutton(range_frame, text=text, variable=range_var, value=val).grid(row=0, column=idx, sticky=tk.W, padx=(0, 12))
 
-        ttk.Radiobutton(range_frame, text="今日", variable=range_var, value="day").grid(row=0, column=0, sticky=tk.W)
-        ttk.Radiobutton(range_frame, text="本周", variable=range_var, value="week").grid(row=0, column=1, sticky=tk.W)
-        ttk.Radiobutton(range_frame, text="本月", variable=range_var, value="month").grid(row=0, column=2, sticky=tk.W)
-        ttk.Radiobutton(range_frame, text="自定义", variable=range_var, value="custom").grid(row=0, column=3,
-                                                                                             sticky=tk.W)
-
-        # 自定义时间范围框架
         custom_frame = ttk.Frame(range_frame)
-        custom_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=5)
-
+        custom_frame.grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
         ttk.Label(custom_frame, text="从:").pack(side=tk.LEFT)
-        start_date_entry = ttk.Entry(custom_frame, width=12)
-        start_date_entry.pack(side=tk.LEFT, padx=5)
-        start_date_entry.insert(0, datetime.now().strftime("%Y-%m-%d"))
+        start_entry = ttk.Entry(custom_frame, width=13)
+        start_entry.pack(side=tk.LEFT, padx=5)
+        start_entry.insert(0, datetime.now().strftime("%Y-%m-%d"))
+        ttk.Label(custom_frame, text="到:").pack(side=tk.LEFT, padx=(12, 0))
+        end_entry = ttk.Entry(custom_frame, width=13)
+        end_entry.pack(side=tk.LEFT, padx=5)
+        end_entry.insert(0, datetime.now().strftime("%Y-%m-%d"))
+        ttk.Label(custom_frame, text="筛选:").pack(side=tk.LEFT, padx=(18, 5))
+        filter_var = tk.StringVar()
+        filter_entry = ttk.Entry(custom_frame, textvariable=filter_var, width=18)
+        filter_entry.pack(side=tk.LEFT)
 
-        ttk.Label(custom_frame, text="到:").pack(side=tk.LEFT, padx=(10, 0))
-        end_date_entry = ttk.Entry(custom_frame, width=12)
-        end_date_entry.pack(side=tk.LEFT, padx=5)
-        end_date_entry.insert(0, datetime.now().strftime("%Y-%m-%d"))
-
-        # 生成报告按钮
-        def generate_report():
-            time_range = range_var.get()
-            start_date = None
-            end_date = None
-
-            if time_range == "custom":
+        def calc_range():
+            mode = range_var.get()
+            if mode == "custom":
                 try:
-                    start_date = datetime.strptime(start_date_entry.get(), "%Y-%m-%d")
-                    end_date = datetime.strptime(end_date_entry.get(), "%Y-%m-%d")
+                    return (datetime.strptime(start_entry.get(), "%Y-%m-%d"),
+                            datetime.strptime(end_entry.get(), "%Y-%m-%d"))
                 except ValueError:
-                    messagebox.showerror("错误", "日期格式错误，请使用 YYYY-MM-DD 格式")
-                    return
+                    messagebox.showerror("错误", "日期格式错误，请使用 YYYY-MM-DD 格式", parent=parent)
+                    return None
+            end = datetime.now()
+            if mode == "day":
+                start = end.replace(hour=0, minute=0, second=0, microsecond=0)
+            elif mode == "week":
+                start = (end - timedelta(days=end.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+            elif mode == "month":
+                start = end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             else:
-                end_date = datetime.now()
-                if time_range == "day":
-                    start_date = end_date.replace(hour=0, minute=0, second=0, microsecond=0)
-                elif time_range == "week":
-                    start_date = end_date - timedelta(days=end_date.weekday())
-                    start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
-                elif time_range == "month":
-                    start_date = end_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                start = datetime(1970, 1, 1)
+            return start, end
 
-            # 生成统计报告
-            self.generate_statistics_report(stats_tree, start_date, end_date)
-
-        ttk.Button(range_frame, text="生成报告", command=generate_report).grid(row=2, column=0, pady=10)
-
-        # 统计结果框架
-        result_frame = ttk.LabelFrame(parent, text="统计结果", padding="10")
-        result_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # 统计结果表格
+        result_frame = ttk.LabelFrame(parent, text="统计结果（点击列标题可排序）", padding=10)
+        result_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
         columns = ("程序名", "总时间", "前台时间", "后台时间")
-        stats_tree = ttk.Treeview(result_frame, columns=columns, show="headings")
-
-        # 设置列标题和排序功能
+        tree = ttk.Treeview(result_frame, columns=columns, show="headings")
         for col in columns:
-            stats_tree.heading(col, text=col,
-                               command=lambda c=col: self.treeview_sort_column(stats_tree, c, False))
-            stats_tree.column(col, width=150)
+            tree.heading(col, text=col, command=lambda c=col: self.treeview_sort_column(tree, c, False))
+            tree.column(col, width=170 if col == "程序名" else 140, anchor=tk.W if col == "程序名" else tk.CENTER)
+        tree.tag_configure("total_row", background="#E8F5F0", font=(FONT_FAMILY, 9, "bold"))
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(result_frame, orient=tk.VERTICAL, command=tree.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.configure(yscrollcommand=sb.set)
 
-        stats_tree.pack(fill=tk.BOTH, expand=True)
+        state = {"start": None, "end": None, "rows": []}
 
-        # 初始生成今日报告
-        end_date = datetime.now()
-        start_date = end_date.replace(hour=0, minute=0, second=0, microsecond=0)
-        self.generate_statistics_report(stats_tree, start_date, end_date)
+        def report():
+            r = calc_range()
+            if r is None:
+                return
+            state["start"], state["end"] = r
+            self.generate_statistics_report(tree, r[0], r[1], filter_var.get().strip().lower(), state)
 
-    def generate_statistics_report(self, tree, start_date, end_date):
-        """生成统计报告"""
-        # 清空表格
+        def export_csv():
+            rows = state["rows"]
+            if not rows:
+                messagebox.showinfo("提示", "当前没有可导出的数据", parent=parent)
+                return
+            path = filedialog.asksaveasfilename(
+                parent=parent, title="导出统计报表", defaultextension=".csv",
+                filetypes=[("CSV 文件", "*.csv")],
+                initialfilename=f"喵踪时录统计_{datetime.now():%Y%m%d}.csv"
+            )
+            if not path:
+                return
+            import csv
+            try:
+                with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["程序名", "备注", "总时间", "前台时间", "后台时间"])
+                    for program, (display, total, fg, bg) in rows:
+                        w.writerow([program, self.program_notes.get(program, ""),
+                                    format_time(total), format_time(fg), format_time(bg)])
+                messagebox.showinfo("成功", f"已导出 {len(rows)} 条记录到：\n{path}", parent=parent)
+            except Exception as e:
+                messagebox.showerror("错误", f"导出失败：{e}", parent=parent)
+
+        action_frame = ttk.Frame(parent)
+        action_frame.pack(fill=tk.X, padx=10, pady=(4, 10))
+        ttk.Button(action_frame, text="生成报告", command=report).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(action_frame, text="导出 CSV", command=export_csv).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(action_frame, text="数据体检", command=lambda: self.show_data_health(parent)).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(action_frame, text="备份全部数据", command=self.backup_data).pack(side=tk.LEFT)
+        filter_var.trace_add("write", lambda *a: report())
+        for rb in range_frame.winfo_children():
+            if isinstance(rb, ttk.Radiobutton):
+                rb.configure(command=report)
+        report()
+
+    def generate_statistics_report(self, tree, start_date, end_date, keyword="", state=None):
         for item in tree.get_children():
             tree.delete(item)
-
-        # 统计每个程序在指定时间范围内的使用时间（从全局数据中获取）
         program_stats = {}
-
         for program, data in self.programs.items():
-            total_time = 0
-            foreground_time = 0
-            background_time = 0
-
-            # 遍历每日数据，统计在时间范围内的数据
-            for date_str, daily_data in data.get("daily_data", {}).items():
+            total = fg = bg = 0.0
+            for date_str, daily in (data.get("daily_data") or {}).items():
                 try:
-                    date = datetime.strptime(date_str, "%Y-%m-%d")
-                    if start_date.date() <= date.date() <= end_date.date():
-                        total_time += daily_data.get("total_time", 0)
-                        foreground_time += daily_data.get("foreground_time", 0)
-                        background_time += daily_data.get("background_time", 0)
+                    d = datetime.strptime(date_str, "%Y-%m-%d")
                 except ValueError:
                     continue
+                if start_date.date() <= d.date() <= end_date.date():
+                    total += daily.get("total_time", 0)
+                    fg += daily.get("foreground_time", 0)
+                    bg += daily.get("background_time", 0)
+            if total > 0:
+                program_stats[program] = (total, fg, bg)
 
-            if total_time > 0:
-                program_stats[program] = {
-                    "total_time": total_time,
-                    "foreground_time": foreground_time,
-                    "background_time": background_time
-                }
-
-        # 按总时间排序并添加到表格
-        sorted_programs = sorted(program_stats.items(), key=lambda x: x[1]["total_time"], reverse=True)
-
-        for program, stats in sorted_programs:
-            # 获取程序备注
+        rows = []
+        for program, (total, fg, bg) in program_stats.items():
             note = self.program_notes.get(program, "")
-            # 如果有备注，在程序名后面显示备注
-            display_name = f"{program} ({note})" if note else program
+            display = f"{program} ({note})" if note else program
+            if keyword and keyword not in display.lower():
+                continue
+            rows.append((program, (display, total, fg, bg)))
+        rows.sort(key=lambda x: x[1][1], reverse=True)
+        if state is not None:
+            state["rows"] = rows
 
-            tree.insert("", tk.END, values=(
-                display_name,
-                self.format_time(stats["total_time"]),
-                self.format_time(stats["foreground_time"]),
-                self.format_time(stats["background_time"])
-            ))
-
-        # 确保按总时间列降序排列（时间最长的在最上面）
-        tree.heading("总时间", command=lambda: self.treeview_sort_column(tree, "总时间", False))
-        tree.heading("总时间", text="总时间 ↓")
+        for program, (display, total, fg, bg) in rows:
+            tree.insert("", tk.END, iid=program, values=(display, format_time(total), format_time(fg), format_time(bg)))
+        sum_total = sum(v[1] for _, v in rows)
+        sum_fg = sum(v[2] for _, v in rows)
+        sum_bg = sum(v[3] for _, v in rows)
+        tree.insert("", tk.END, iid="__total__",
+                    values=(f"合计（{len(rows)} 个程序）", format_time(sum_total), format_time(sum_fg), format_time(sum_bg)),
+                    tags=("total_row",))
+        tree.heading("总时间", text="总时间 ↓",
+                     command=lambda: self.treeview_sort_column(tree, "总时间", False))
 
     def treeview_sort_column(self, tree, col, reverse):
-        """对Treeview的列进行排序"""
-        # 获取所有项目
-        l = [(tree.set(k, col), k) for k in tree.get_children('')]
-
-        # 根据列类型决定排序方式
-        if col in ["总时间", "前台时间", "后台时间"]:
-            # 时间列：将时间字符串转换为秒数进行排序
-            def time_to_seconds(time_str):
-                try:
-                    h, m, s = map(int, time_str.split(':'))
-                    return h * 3600 + m * 60 + s
-                except:
-                    return 0
-
-            l.sort(key=lambda x: time_to_seconds(x[0]), reverse=reverse)
+        rows = [(tree.set(k, col), k) for k in tree.get_children("") if k != "__total__"]
+        if col in ("总时间", "前台时间", "后台时间"):
+            rows.sort(key=lambda x: parse_time_to_seconds(x[0]), reverse=reverse)
         else:
-            # 文本列：按字母顺序排序
-            l.sort(key=lambda x: x[0].lower(), reverse=reverse)
+            rows.sort(key=lambda x: x[0].lower(), reverse=reverse)
+        for idx, (_, k) in enumerate(rows):
+            tree.move(k, "", idx)
+        if tree.exists("__total__"):
+            tree.move("__total__", "", tk.END)
+        new_reverse = not reverse
+        arrow = " ↑" if new_reverse else " ↓"
+        tree.heading(col, text=col + arrow,
+                     command=lambda: self.treeview_sort_column(tree, col, new_reverse))
 
-        # 重新排列项目
-        for index, (_, k) in enumerate(l):
-            tree.move(k, '', index)
+    # -----------------------------------------------------------------------
+    # 数据体检与修复
+    # -----------------------------------------------------------------------
 
-        # 切换排序方向并更新列标题
-        reverse = not reverse
-        arrow = " ↑" if reverse else " ↓"
-        tree.heading(col, command=lambda: self.treeview_sort_column(tree, col, reverse))
-        tree.heading(col, text=col + arrow)
+    def detect_data_anomalies(self):
+        """识别旧版计时缺陷造成的数据污染：单日超 24 小时，或多个程序被同步累加相同大数值"""
+        by_date = {}
+        for program, data in self.programs.items():
+            for date_str, daily in (data.get("daily_data") or {}).items():
+                by_date.setdefault(date_str, []).append((
+                    program,
+                    float(daily.get("total_time", 0) or 0),
+                    float(daily.get("foreground_time", 0) or 0),
+                ))
+        anomalies = []
+        for date_str, rows in sorted(by_date.items(), reverse=True):
+            bad = {}
+            groups = {}
+            for program, total, fg in rows:
+                if total > 24 * 3600:
+                    bad[program] = (total, fg, "单日超过 24 小时")
+                if total > 6 * 3600:
+                    groups.setdefault(round(total, 2), []).append(program)
+            for val, programs in groups.items():
+                if len(programs) >= 3:
+                    fg_map = {p: fg for p, _, fg in rows}
+                    for p in programs:
+                        bad.setdefault(p, (val, fg_map.get(p, 0), "多程序同步异常累加"))
+            if bad:
+                anomalies.append((date_str, bad))
+        return anomalies
+
+    def repair_data_anomalies(self, anomalies):
+        """备份后，将受污染日期的总/后台时间校正为可信的前台时间，并重算全局累计"""
+        self.backup_data(silent=True)
+        touched = set()
+        for date_str, bad in anomalies:
+            for program in bad:
+                daily = self.programs.get(program, {}).get("daily_data", {}).get(date_str)
+                if not daily:
+                    continue
+                daily["total_time"] = float(daily.get("foreground_time", 0) or 0)
+                daily["background_time"] = 0.0
+                touched.add(program)
+        for program in touched:
+            g = self.programs[program]
+            g["total_time"] = sum(float(d.get("total_time", 0) or 0) for d in g["daily_data"].values())
+            g["foreground_time"] = sum(float(d.get("foreground_time", 0) or 0) for d in g["daily_data"].values())
+            g["background_time"] = sum(float(d.get("background_time", 0) or 0) for d in g["daily_data"].values())
+            t = self.tracking_programs.get(program)
+            if t:
+                t["total_time"] = g["total_time"]
+                t["foreground_time"] = g["foreground_time"]
+                t["background_time"] = g["background_time"]
+                t["daily_data"] = g["daily_data"]
+        self.save_data()
+        self.update_tracking_display()
+        return len(touched)
+
+    def show_data_health(self, parent):
+        anomalies = self.detect_data_anomalies()
+        win = tk.Toplevel(parent)
+        win.title("数据体检")
+        win.geometry("720x480")
+        win.transient(parent)
+        if self.icon_path:
+            try:
+                win.iconbitmap(self.icon_path)
+            except Exception:
+                pass
+        main = ttk.Frame(win, padding=12)
+        main.pack(fill=tk.BOTH, expand=True)
+        if not anomalies:
+            ttk.Label(main, text="数据体检通过：未发现异常累加工时。", font=(FONT_FAMILY, 11, "bold")).pack(pady=30)
+            return
+
+        affected = set()
+        for _, bad in anomalies:
+            affected.update(bad.keys())
+        ttk.Label(main, text="发现疑似异常记录（旧版计时缺陷：单日所有程序被同步累加 24～48 小时）",
+                  font=(FONT_FAMILY, 11, "bold"), foreground="#B45309").pack(anchor=tk.W)
+        ttk.Label(main, text=f"异常日期：{len(anomalies)} 天 ｜ 涉及程序：{len(affected)} 个\n"
+                             "前台时间相对可信；受污染的是「总时间」和「后台时间」。\n"
+                             "修复会先自动备份全部数据，再把异常日期的总时间校正为前台时间、后台时间归零，并同步重算累计值。",
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(8, 10))
+
+        cols = ("日期", "涉及程序数", "异常总时长示例", "可信前台时长示例")
+        tree = ttk.Treeview(main, columns=cols, show="headings", height=10)
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=150)
+        tree.pack(fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(main, orient=tk.VERTICAL, command=tree.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.configure(yscrollcommand=sb.set)
+        for date_str, bad in anomalies[:60]:
+            sample = next(iter(bad.items()))
+            tree.insert("", tk.END, values=(
+                date_str, len(bad), format_time(sample[1][0]), format_time(sample[1][1])
+            ))
+        ttk.Label(main, text=f"（列表仅显示最近 60 天，共 {len(anomalies)} 天）").pack(anchor=tk.W, pady=(4, 0))
+
+        def do_repair():
+            if not messagebox.askyesno("确认修复",
+                                       "修复前会自动备份当前全部数据。\n\n"
+                                       "修复后，异常日期的「总时间/后台时间」将以可信的「前台时间」为准，\n"
+                                       "无法还原的后台时长将被舍弃。确定继续吗？", parent=win):
+                return
+            count = self.repair_data_anomalies(anomalies)
+            messagebox.showinfo("修复完成", f"已修复 {len(anomalies)} 天、{count} 个程序的异常记录，并已自动备份原数据。", parent=win)
+            win.destroy()
+
+        btn = ttk.Frame(main)
+        btn.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(btn, text="备份并修复异常数据", command=do_repair).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(btn, text="暂不修复", command=win.destroy).pack(side=tk.LEFT)
+
+    # -----------------------------------------------------------------------
+    # 数据备份与启动程序
+    # -----------------------------------------------------------------------
+
+    def backup_data(self, silent=False):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = os.path.join(self.data_dir, "手动备份", stamp)
+        try:
+            os.makedirs(dest, exist_ok=True)
+            copied = []
+            for name in DATA_FILES:
+                src = self._path(name)
+                if os.path.exists(src):
+                    shutil.copy2(src, os.path.join(dest, name))
+                    copied.append(name)
+            if not silent:
+                messagebox.showinfo("备份完成", f"已备份 {len(copied)} 个数据文件到：\n{dest}")
+            return dest
+        except Exception as e:
+            if not silent:
+                messagebox.showerror("错误", f"备份失败：{e}")
+            return ""
+
+    def on_program_double_click(self, event):
+        iid = self.program_tree.identify_row(event.y)
+        if iid:
+            self.launch_application(iid)
+
+    def launch_application(self, program_name):
+        """按进程名查找并启动对应程序"""
+        try:
+            # 1) 通过注册表 App Paths 查找（覆盖大多数已安装软件）
+            try:
+                import winreg
+                key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                     rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{program_name}")
+                exe, _ = winreg.QueryValueEx(key, None)
+                winreg.CloseKey(key)
+                if exe and os.path.exists(exe.strip('"')):
+                    subprocess.Popen(exe.strip('"'), shell=False)
+                    self.set_status(f"已启动: {program_name}")
+                    return
+            except Exception:
+                pass
+            # 2) PATH 中查找
+            for path in os.environ.get("PATH", "").split(os.pathsep):
+                for candidate in (program_name, program_name + ".exe" if not program_name.endswith(".exe") else program_name):
+                    full = os.path.join(path, candidate)
+                    if os.path.isfile(full):
+                        subprocess.Popen([full])
+                        self.set_status(f"已启动: {program_name}")
+                        return
+            # 3) 交给 Windows 搜索
+            subprocess.Popen(f'start "" "{program_name}"', shell=True)
+            self.set_status(f"已尝试启动: {program_name}")
+        except Exception as e:
+            log_message(f"启动 {program_name} 失败：{e}", "WARN")
+            messagebox.showerror("错误", f"无法启动程序：{program_name}\n{e}")
+
+    # -----------------------------------------------------------------------
+    # 版本更新（非模态横幅，不打断使用）
+    # -----------------------------------------------------------------------
+
+    def silent_check_update(self):
+        if not self.updater:
+            return
+        def work():
+            info, source, err = self.updater.check(timeout=6)
+            if info and info.version != self.skipped_version:
+                self.ui_call(self.show_update_banner, info, source)
+        threading.Thread(target=work, daemon=True).start()
+
+    def manual_check_update(self):
+        if not self.updater:
+            self.set_status("当前为源码运行模式，无内置更新")
+            return
+        if self.update_checking:
+            self.set_status("正在检查更新，请稍候…")
+            return
+        self.update_checking = True
+        self.check_button.config(state=tk.DISABLED, text="检查中…")
+        self.set_status("正在检查更新…")
+
+        def work():
+            info, source, err = self.updater.check(timeout=8)
+            self.ui_call(self._on_manual_check_done, info, source, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_manual_check_done(self, info, source, err):
+        self.update_checking = False
+        self.check_button.config(state=tk.NORMAL, text="检查更新")
+        if info:
+            self.set_status(f"发现新版本 v{info.version}（来源：{source}）")
+            self.show_update_banner(info, source)
+        elif err:
+            self.set_status(f"检查更新失败：{err}")
+        else:
+            self.set_status(f"已是最新版本 v{APP_VERSION}（来源：{source}）")
+
+    def show_update_banner(self, info, source):
+        self.pending_update = info
+        self.banner_title.config(text=f"发现新版本 v{info.version}（当前 v{APP_VERSION} · 来源 {source}）")
+        notes = (info.notes or "").strip().replace("\r", "")
+        if len(notes) > 120:
+            notes = notes[:120] + "…"
+        self.banner_notes.config(text=notes or "已修复若干问题并优化体验，可随时更新。")
+        self.banner_frame.pack(fill=tk.X, pady=(0, 8))
+        self.banner_buttons.pack(fill=tk.X, pady=(4, 0))
+        self.progress_bar.pack_forget()
+        self.set_status(f"发现新版本 v{info.version}，可在顶部横幅选择更新")
+
+    def dismiss_update_banner(self):
+        self.banner_frame.pack_forget()
+        self.progress_bar.pack_forget()
+
+    def start_update(self):
+        info = getattr(self, "pending_update", None)
+        if not info or not self.updater:
+            return
+        self.update_cancel.clear()
+        self.banner_buttons.pack_forget()
+        self.progress_bar.pack(fill=tk.X, pady=(4, 0))
+        self.progress_var.set(0)
+        self.banner_notes.config(text="准备下载新版本…")
+        self.set_status("正在下载新版本…")
+
+        def work():
+            try:
+                path = self.updater.download(info, progress=self._on_download_progress, cancel=self.update_cancel)
+                self.ui_call(self._on_download_done, path, None)
+            except Exception as e:
+                self.ui_call(self._on_download_done, None, str(e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_download_progress(self, pct, stage):
+        def update():
+            self.progress_var.set(pct)
+            self.banner_notes.config(text=f"{stage} {int(pct * 100)}%")
+            self.set_status(f"更新：{stage} {int(pct * 100)}%")
+        self.ui_call(update)
+
+    def _on_download_done(self, path, err):
+        if err or not path:
+            self.banner_notes.config(text=f"下载失败：{err}（不影响当前使用）")
+            self.banner_buttons.pack(fill=tk.X, pady=(4, 0))
+            self.set_status(f"更新下载失败：{err}")
+            return
+        ok, msg = self.updater.apply(path)
+        if not ok:
+            self.banner_notes.config(text=msg)
+            self.banner_buttons.pack(fill=tk.X, pady=(4, 0))
+            self.set_status(msg)
+            return
+        self.banner_notes.config(text=f"{msg}。软件不会自动关闭，可随时重启使用新版。")
+        for w in self.banner_buttons.winfo_children():
+            w.destroy()
+        ttk.Button(self.banner_buttons, text="立即重启", command=self.restart_app).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(self.banner_buttons, text="稍后重启", command=self.dismiss_update_banner).pack(side=tk.LEFT)
+        self.banner_buttons.pack(fill=tk.X, pady=(4, 0))
+        self.set_status("新版本已安装，可点「立即重启」或稍后手动重开")
+
+    def restart_app(self):
+        self.on_closing()
+        if self.updater and self.updater.restart():
+            self.root.quit()
+            self.root.destroy()
+            # 3 秒兜底，确保单文件程序彻底退出
+            def force_exit():
+                time.sleep(3)
+                os._exit(0)
+            threading.Thread(target=force_exit, daemon=True).start()
+        else:
+            messagebox.showinfo("提示", "请手动关闭并重新打开程序以使用新版本")
+
+    # -----------------------------------------------------------------------
+    # 界面搭建
+    # -----------------------------------------------------------------------
+
+    def create_widgets(self):
+        style = ttk.Style()
+        try:
+            style.configure(".", font=(FONT_FAMILY, 9))
+            style.configure("Treeview", rowheight=24)
+            style.configure("Treeview.Heading", font=(FONT_FAMILY, 9, "bold"))
+        except Exception:
+            pass
+
+        main = ttk.Frame(self.root, padding=10)
+        main.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        main.columnconfigure(1, weight=1)
+        main.rowconfigure(1, weight=1)
+
+        # 顶部抬头：标题 + 常驻版本号 + 检查更新
+        header = ttk.Frame(main)
+        header.grid(row=0, column=0, columnspan=3, pady=(0, 8), sticky=(tk.W, tk.E))
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="程序使用时间统计", font=(FONT_FAMILY, 15, "bold")).grid(row=0, column=0, sticky=tk.W)
+        right = ttk.Frame(header)
+        right.grid(row=0, column=1, sticky=tk.E)
+        ttk.Label(right, text=f"v{APP_VERSION}", foreground="#00806A", font=(FONT_FAMILY, 9, "bold")).pack(side=tk.LEFT, padx=(0, 8))
+        self.check_button = ttk.Button(right, text="检查更新", command=self.manual_check_update, width=10)
+        self.check_button.pack(side=tk.LEFT)
+        self.health_button = ttk.Button(right, text="数据体检",
+                                        command=lambda: self.show_data_health(self.root))
+        self.scheme_sep_label = ttk.Label(right, text="  |  当前方案:", font=(FONT_FAMILY, 9))
+        self.scheme_sep_label.pack(side=tk.LEFT, padx=(8, 5))
+
+        self.scheme_combo = ttk.Combobox(right, values=list(self.schemes.keys()), width=14)
+        self.scheme_combo.pack(side=tk.LEFT, padx=(0, 5))
+        self.scheme_combo.bind("<<ComboboxSelected>>", self.on_scheme_selected)
+        if self.current_scheme in self.schemes:
+            self.scheme_combo.set(self.current_scheme)
+        elif self.schemes:
+            self.current_scheme = next(iter(self.schemes))
+            self.scheme_combo.set(self.current_scheme)
+        ttk.Button(right, text="新增方案", command=self.create_new_scheme).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(right, text="保存方案", command=self.save_current_scheme).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(right, text="删除方案", command=self.delete_scheme).pack(side=tk.LEFT)
+
+        # 非模态更新横幅（默认隐藏）
+        self.banner_frame = ttk.LabelFrame(main, text="版本更新", padding=8)
+        self.banner_title = ttk.Label(self.banner_frame, text="", font=(FONT_FAMILY, 9, "bold"))
+        self.banner_title.pack(fill=tk.X)
+        self.banner_notes = ttk.Label(self.banner_frame, text="", wraplength=900, justify=tk.LEFT)
+        self.banner_notes.pack(fill=tk.X, pady=(3, 0))
+        self.banner_buttons = ttk.Frame(self.banner_frame)
+        ttk.Button(self.banner_buttons, text="立即更新", command=self.start_update).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(self.banner_buttons, text="跳过此版本",
+                   command=lambda: (setattr(self, "skipped_version", getattr(self, "pending_update", None).version
+                                             if getattr(self, "pending_update", None) else None),
+                                    self.dismiss_update_banner())).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(self.banner_buttons, text="稍后再说", command=self.dismiss_update_banner).pack(side=tk.LEFT)
+        self.progress_var = tk.DoubleVar()
+        self.progress_bar = ttk.Progressbar(self.banner_frame, variable=self.progress_var, maximum=1.0)
+
+        # 运行中的程序列表
+        list_frame = ttk.LabelFrame(main, text="当前运行的程序（按内存占用排序，双击可启动）", padding=5)
+        list_frame.grid(row=1, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 8))
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+        self.program_tree = ttk.Treeview(list_frame, columns=("程序名", "内存占用"), show="headings", selectmode="extended")
+        self.program_tree.heading("程序名", text="程序名", command=lambda: self.sort_tree(self.program_tree, "程序名"))
+        self.program_tree.heading("内存占用", text="内存占用", command=lambda: self.sort_tree(self.program_tree, "内存占用"))
+        self.program_tree.column("程序名", width=340)
+        self.program_tree.column("内存占用", width=120, anchor=tk.E)
+        self.program_tree.tag_configure("highlight", background="#FFE066")
+        self.program_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.program_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.program_tree))
+        self.program_tree.bind("<Double-1>", self.on_program_double_click)
+        sb1 = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.program_tree.yview)
+        sb1.grid(row=0, column=1, sticky=(tk.N, tk.S))
+        self.program_tree.configure(yscrollcommand=sb1.set)
+
+        # 操作按钮
+        btn_frame = ttk.Frame(main)
+        btn_frame.grid(row=2, column=0, columnspan=3, pady=(0, 8))
+        buttons = [
+            ("刷新列表", lambda: self.update_program_list(force=True)),
+            ("添加监控", self.add_to_tracking),
+            ("隐藏选中", self.hide_selected_programs),
+            ("暂停监控", self.toggle_tracking),
+            ("清除数据", self.clear_data),
+            ("隐藏管理", self.manage_hidden_programs),
+            ("备注管理", self.manage_notes),
+            ("统计报表", self.show_statistics),
+        ]
+        for idx, (text, cmd) in enumerate(buttons):
+            btn = ttk.Button(btn_frame, text=text, command=cmd)
+            btn.grid(row=0, column=idx, padx=(0, 6))
+            if text == "暂停监控":
+                self.track_button = btn
+        self.auto_refresh_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(btn_frame, text="自动刷新", variable=self.auto_refresh_var,
+                        command=lambda: setattr(self, "auto_refresh", self.auto_refresh_var.get())).grid(row=0, column=8)
+
+        # 监控列表
+        track_frame = ttk.LabelFrame(main, text="监控中的程序（实时更新）", padding=5)
+        track_frame.grid(row=3, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 8))
+        track_frame.columnconfigure(0, weight=1)
+        track_frame.rowconfigure(0, weight=1)
+        cols = ("程序名", "类型", "总时间", "前台时间", "后台时间")
+        self.tracking_tree = ttk.Treeview(track_frame, columns=cols, show="headings")
+        for col in cols:
+            self.tracking_tree.heading(col, text=col)
+            self.tracking_tree.column(col, width=160 if col == "程序名" else 110,
+                                      anchor=tk.W if col == "程序名" else tk.CENTER)
+        self.tracking_tree.tag_configure("highlight", background="#FFE066")
+        self.tracking_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.tracking_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.tracking_tree))
+        sb2 = ttk.Scrollbar(track_frame, orient=tk.VERTICAL, command=self.tracking_tree.yview)
+        sb2.grid(row=0, column=1, sticky=(tk.N, tk.S))
+        self.tracking_tree.configure(yscrollcommand=sb2.set)
+        ttk.Button(track_frame, text="删除选中程序", command=self.remove_from_tracking).grid(row=1, column=0, pady=(5, 0))
+
+        # 状态栏
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(main, textvariable=self.status_var, relief=tk.SUNKEN, padding=(6, 3)).grid(
+            row=4, column=0, columnspan=3, sticky=(tk.W, tk.E))
+
+    @staticmethod
+    def sort_tree(tree, col):
+        rows = [(tree.set(k, col), k) for k in tree.get_children("")]
+        if col == "内存占用":
+            def mem_to_mb(s):
+                try:
+                    return float(s.replace("MB", "").strip())
+                except ValueError:
+                    return 0.0
+            rows.sort(key=lambda x: mem_to_mb(x[0]), reverse=True)
+            tree.heading(col, text="内存占用 ↓", command=lambda: AppTimeTracker.sort_tree_asc(tree, col))
+        else:
+            rows.sort(key=lambda x: x[0].lower())
+            tree.heading(col, text="程序名 ↑", command=lambda: AppTimeTracker.sort_tree_desc(tree, col))
+        for idx, (_, k) in enumerate(rows):
+            tree.move(k, "", idx)
+
+    @staticmethod
+    def sort_tree_asc(tree, col):
+        rows = [(tree.set(k, col), k) for k in tree.get_children("")]
+        rows.sort(key=lambda x: (float(x[0].replace("MB", "").strip()) if col == "内存占用" else x[0].lower()))
+        for idx, (_, k) in enumerate(rows):
+            tree.move(k, "", idx)
+        tree.heading(col, text=("内存占用 ↑" if col == "内存占用" else "程序名 ↑"),
+                     command=lambda: AppTimeTracker.sort_tree_desc(tree, col))
+
+    @staticmethod
+    def sort_tree_desc(tree, col):
+        rows = [(tree.set(k, col), k) for k in tree.get_children("")]
+        rows.sort(key=lambda x: (float(x[0].replace("MB", "").strip()) if col == "内存占用" else x[0].lower()), reverse=True)
+        for idx, (_, k) in enumerate(rows):
+            tree.move(k, "", idx)
+        tree.heading(col, text=("内存占用 ↓" if col == "内存占用" else "程序名 ↓"),
+                     command=lambda: AppTimeTracker.sort_tree_asc(tree, col))
 
     def on_closing(self):
-        """程序关闭时的处理"""
         self.is_tracking = False
-        # 等待监控线程结束（最多等待2秒）
         if self.tracking_thread and self.tracking_thread.is_alive():
             self.tracking_thread.join(timeout=2)
-
-        # 保存当前方案数据
         self.save_current_scheme_data()
         self.save_data()
         self.save_schemes_to_file()
         self.save_hidden_programs()
-        self.save_notes()  # 保存备注数据
-
-        # 关闭socket
+        self.save_notes()
         try:
-            if hasattr(self, 'socket'):
+            if self.socket:
                 self.socket.close()
-        except:
+        except Exception:
+            pass
+        log_message("正常退出")
+
+
+def main():
+    def handle_uncaught(exc_type, exc_value, exc_tb):
+        import traceback
+        detail = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log_message(f"未捕获异常：\n{detail}", "ERROR")
+        try:
+            messagebox.showerror(f"{APP_NAME} 出错", f"程序遇到异常，已记录到日志文件：\n{get_data_dir()}\\喵踪时录.log\n\n{exc_value}")
+        except Exception:
             pass
 
-    def create_widgets(self):
-        # 主框架
-        main_frame = ttk.Frame(self.root, padding="10")
-        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+    sys.excepthook = handle_uncaught
+    threading.excepthook = lambda args: handle_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
 
-        # 配置网格权重
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=1)
-        main_frame.rowconfigure(1, weight=1)
-
-        # 标题和方案管理框架
-        header_frame = ttk.Frame(main_frame)
-        header_frame.grid(row=0, column=0, columnspan=3, pady=(0, 10), sticky=(tk.W, tk.E))
-        header_frame.columnconfigure(1, weight=1)
-
-        # 标题
-        title_label = ttk.Label(header_frame, text="程序使用时间统计", font=("Arial", 16, "bold"))
-        title_label.grid(row=0, column=0, sticky=tk.W)
-
-        # 方案管理框架
-        scheme_frame = ttk.Frame(header_frame)
-        scheme_frame.grid(row=0, column=1, sticky=tk.E)
-
-        ttk.Label(scheme_frame, text="当前方案:").grid(row=0, column=0, padx=(0, 5))
-
-        self.scheme_combo = ttk.Combobox(scheme_frame, values=list(self.schemes.keys()), width=15)
-        self.scheme_combo.grid(row=0, column=1, padx=(0, 5))
-        self.scheme_combo.bind('<<ComboboxSelected>>', self.on_scheme_selected)
-
-        # 在创建界面时设置方案下拉框的初始值
-        if self.current_scheme in self.schemes:
-            self.scheme_combo.set(self.current_scheme)
-        elif self.schemes:
-            # 如果有方案但当前方案不在其中，选择第一个方案
-            first_scheme = list(self.schemes.keys())[0]
-            self.scheme_combo.set(first_scheme)
-            self.current_scheme = first_scheme
-
-        # 修改按钮：新增方案和保存当前方案
-        ttk.Button(scheme_frame, text="新增方案", command=self.create_new_scheme).grid(row=0, column=2, padx=(0, 5))
-        ttk.Button(scheme_frame, text="保存当前方案", command=self.save_current_scheme).grid(row=0, column=3,
-                                                                                             padx=(0, 5))
-        ttk.Button(scheme_frame, text="删除方案", command=self.delete_scheme).grid(row=0, column=4)
-
-        # 程序列表框架
-        list_frame = ttk.LabelFrame(main_frame, text="当前运行的程序 (按内存占用排序)", padding="5")
-        list_frame.grid(row=1, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10))
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(0, weight=1)
-
-        # 使用Treeview代替Listbox，显示程序名和内存占用两列
-        columns = ("程序名", "内存占用")
-        self.program_tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="extended")
-
-        # 设置列标题
-        self.program_tree.heading("程序名", text="程序名")
-        self.program_tree.heading("内存占用", text="内存占用")
-
-        # 设置列宽
-        self.program_tree.column("程序名", width=300)
-        self.program_tree.column("内存占用", width=100)
-
-        # 配置高亮样式 - 使用更明显的颜色
-        style = ttk.Style()
-        style.configure("Highlight.Treeview", background="#FFD700")  # 使用金色背景，更明显
-        self.program_tree.tag_configure('highlight', background='#FFD700')
-
-        self.program_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-
-        # 绑定点击事件 - 使用ButtonPress-1而不是ButtonRelease-1
-        self.program_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.program_tree))
-        # 绑定双击事件
-        self.program_tree.bind("<Double-1>", self.on_program_double_click)
-
-        # 滚动条
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.program_tree.yview)
-        scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        self.program_tree.configure(yscrollcommand=scrollbar.set)
-
-        # 按钮框架
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=2, column=0, columnspan=3, pady=(0, 10))
-
-        # 刷新按钮
-        refresh_button = ttk.Button(button_frame, text="刷新程序列表", command=self.update_program_list)
-        refresh_button.grid(row=0, column=0, padx=(0, 10))
-
-        # 添加监控按钮
-        add_button = ttk.Button(button_frame, text="添加选中程序到监控", command=self.add_to_tracking)
-        add_button.grid(row=0, column=1, padx=(0, 10))
-
-        # 隐藏程序按钮
-        hide_button = ttk.Button(button_frame, text="隐藏选中程序", command=self.hide_selected_programs)
-        hide_button.grid(row=0, column=2, padx=(0, 10))
-
-        # 开始/停止监控按钮
-        self.track_button = ttk.Button(button_frame, text="停止监控", command=self.toggle_tracking)
-        self.track_button.grid(row=0, column=3, padx=(0, 10))
-
-        # 清除数据按钮
-        clear_button = ttk.Button(button_frame, text="清除数据", command=self.clear_data)
-        clear_button.grid(row=0, column=4, padx=(0, 10))
-
-        # 管理隐藏程序按钮
-        manage_hidden_button = ttk.Button(button_frame, text="管理隐藏程序", command=self.manage_hidden_programs)
-        manage_hidden_button.grid(row=0, column=5, padx=(0, 10))
-
-        # 在按钮框架中添加备注按钮（在 manage_hidden_button 后面）
-        notes_button = ttk.Button(button_frame, text="管理备注", command=self.manage_notes)
-        notes_button.grid(row=0, column=6, padx=(0, 10))
-
-        # 修改统计按钮的位置
-        stats_button = ttk.Button(button_frame, text="查看统计", command=self.show_statistics)
-        stats_button.grid(row=0, column=7)
-
-        # 监控程序框架
-        tracking_frame = ttk.LabelFrame(main_frame, text="监控中的程序", padding="5")
-        tracking_frame.grid(row=3, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10))
-        tracking_frame.columnconfigure(0, weight=1)
-        tracking_frame.rowconfigure(0, weight=1)
-
-        # 创建Treeview来显示监控数据
-        columns = ("程序名", "类型", "总时间", "前台时间", "后台时间")
-        self.tracking_tree = ttk.Treeview(tracking_frame, columns=columns, show="headings")
-
-        # 设置列标题
-        for col in columns:
-            self.tracking_tree.heading(col, text=col)
-            self.tracking_tree.column(col, width=120)
-
-        # 配置高亮样式 - 使用更明显的颜色
-        self.tracking_tree.tag_configure('highlight', background='#FFD700')
-
-        self.tracking_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-
-        # 绑定点击事件 - 使用ButtonPress-1而不是ButtonRelease-1
-        self.tracking_tree.bind("<Button-1>", lambda e: self.on_treeview_click(e, self.tracking_tree))
-
-        # 滚动条
-        tree_scrollbar = ttk.Scrollbar(tracking_frame, orient=tk.VERTICAL, command=self.tracking_tree.yview)
-        tree_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        self.tracking_tree.configure(yscrollcommand=tree_scrollbar.set)
-
-        # 删除选中按钮
-        remove_button = ttk.Button(tracking_frame, text="删除选中程序", command=self.remove_from_tracking)
-        remove_button.grid(row=1, column=0, pady=(5, 0))
-
-        # 状态栏
-        self.status_var = tk.StringVar()
-        self.status_var.set("就绪")
-        status_bar = ttk.Label(main_frame, textvariable=self.status_var, relief=tk.SUNKEN)
-        status_bar.grid(row=4, column=0, columnspan=3, sticky=(tk.W, tk.E))
-
-    def on_program_double_click(self, event):
-        """双击程序名时尝试启动该程序"""
-        item = self.program_tree.selection()[0] if self.program_tree.selection() else None
-        if item:
-            program_name = self.program_tree.item(item)["values"][0]
-            self.launch_application(program_name)
-
-    def launch_application(self, program_name):
-        """尝试启动应用程序 - 修复版本"""
-        try:
-            # 首先尝试直接启动（对于带路径的程序）
-            if os.path.exists(program_name) and program_name.endswith('.exe'):
-                subprocess.Popen(program_name, shell=True)
-                self.status_var.set(f"已启动: {program_name}")
-                return
-
-            # 尝试在系统路径中查找可执行文件
-            paths = os.environ["PATH"].split(os.pathsep)
-            for path in paths:
-                exe_path = os.path.join(path, program_name)
-                if os.path.exists(exe_path) and os.path.isfile(exe_path):
-                    subprocess.Popen(exe_path, shell=True)
-                    self.status_var.set(f"已启动: {program_name}")
-                    return
-
-                # 尝试添加.exe后缀
-                if not program_name.endswith('.exe'):
-                    exe_name = program_name + '.exe'
-                    exe_path = os.path.join(path, exe_name)
-                    if os.path.exists(exe_path) and os.path.isfile(exe_path):
-                        subprocess.Popen(exe_path, shell=True)
-                        self.status_var.set(f"已启动: {exe_name}")
-                        return
-
-            # 如果以上方法都失败，尝试使用Windows的start命令
-            try:
-                subprocess.Popen(f'start "" "{program_name}"', shell=True)
-                self.status_var.set(f"尝试启动: {program_name}")
-            except Exception as e:
-                self.status_var.set(f"无法启动: {program_name}")
-                messagebox.showerror("错误", f"无法启动程序: {program_name}\n错误信息: {str(e)}")
-
-        except Exception as e:
-            self.status_var.set(f"启动失败: {program_name}")
-            messagebox.showerror("错误", f"启动程序时出错: {str(e)}")
+    root = tk.Tk()
+    try:
+        app = AppTimeTracker(root)
+        root.mainloop()
+    except SystemExit:
+        raise
+    except Exception:
+        handle_uncaught(*sys.exc_info())
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = AppTimeTracker(root)
-
-    try:
-        root.mainloop()
-    except KeyboardInterrupt:
-        # 处理Ctrl+C等中断信号
-        app.on_closing()
-    except Exception as e:
-        print(f"程序运行出错: {e}")
-        app.on_closing()
+    main()

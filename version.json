@@ -1,0 +1,9 @@
+{
+  "version": "1.1.0",
+  "download_url": "https://raw.githubusercontent.com/H-ZHOWEI/miaozongshilu/main/dist/%E5%96%B5%E8%B8%AA%E6%97%B6%E5%BD%95.exe",
+  "notes": "重构计时引擎，修复休眠/跨午夜串时；新增数据体检与一键修复；统计报表支持合计、筛选与导出 CSV；界面增量刷新不闪烁；新增自动备份与内置检查更新。",
+  "sha256": "131540fd538cc668b1ce028aaff770bf4a4f8e30f4cd5fabf6cb133be3016b44",
+  "size": 31130011,
+  "pub_date": "2026-12-26",
+  "mandatory": false
+}

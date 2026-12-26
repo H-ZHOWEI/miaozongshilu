@@ -1,9 +1,10 @@
 @echo off
 chcp 65001 > nul
-:: 高级打包脚本
-pyinstaller --onefile --windowed --noconsole ^
+:: 打包脚本（与仓库发布版一致）
+pyinstaller --onefile --windowed --noconsole --noconfirm ^
 --name "喵踪时录" ^
 --icon=application-note.ico ^
+--hidden-import=updater ^
 reminder_app.py
 
 echo.

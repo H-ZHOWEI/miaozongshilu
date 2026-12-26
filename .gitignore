@@ -4,6 +4,13 @@ program_times.json
 tracking_schemes.json
 program_notes.json
 hidden_programs.json
+# 运行时生成的自动备份 / 手动备份 / 日志 / 更新缓存
+自动备份/
+手动备份/
+update_cache/
+喵踪时录.log
+*.bak
+*.tmp
 
 # ===== 打包中间产物 =====
 build/
